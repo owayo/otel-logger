@@ -261,9 +261,9 @@ struct AggregatorInner {
     codex_sessions: HashMap<String, CodexSession>,
 
     /// Codex は SSE 完了ログと turn metrics の両方で token usage を出す。
-    /// metrics 側に conversation id が無いため、両方に存在する model 単位で
-    /// 最初に観測したソースを採用し、二重計上を避ける。
-    codex_token_sources: HashMap<String, CodexTokenSource>,
+    /// metrics 側に conversation id が無いため、service.name と model の組ごとに
+    /// 最初に観測したソースを採用する。同じモデルを使う別サービスの集計には影響させない。
+    codex_token_sources: HashMap<(String, String), CodexTokenSource>,
 
     /// `conversation.id` 付きの SSE 完了ログを受信したが、対応する `conversation_starts`
     /// session 未受信のまま暫定 provider / effort バケットに入った usage の内訳。
@@ -365,7 +365,7 @@ impl Aggregator {
                             stats,
                             pending_conversation_id,
                         } = parsed;
-                        let source_key = codex_token_source_key(&bucket.model);
+                        let source_key = codex_token_source_key(service, &bucket.model);
                         if g.codex_token_sources.get(&source_key)
                             != Some(&CodexTokenSource::Metrics)
                         {
@@ -763,10 +763,18 @@ fn extract_codex_sse_response_completed(
 /// `unknown` バケットを畳み込む一方、取り消し用の記録は `unknown` のまま残る。その後ログで
 /// token source が切り替わると、中身の無いバケットから引いて `total` だけが減り、
 /// `total == Σbuckets` が崩れる。
-fn claude_metric_model(g: &mut AggregatorInner, attrs: &[KeyValue]) -> String {
-    let model = non_empty(string_attr(attrs, "model").unwrap_or_default().to_string());
+fn claude_metric_model(g: &mut AggregatorInner, point: &NumberDataPoint) -> Option<String> {
+    // 欠測点では値だけでなく、既存バケットを移すモデル名の登録も行わない。
+    if has_no_recorded_value(point.flags) {
+        return None;
+    }
+    let model = non_empty(
+        string_attr(&point.attributes, "model")
+            .unwrap_or_default()
+            .to_string(),
+    );
     register_canonical_claude_model(g, &model);
-    model
+    Some(model)
 }
 
 fn ingest_claude_token(g: &mut AggregatorInner, metric: &Metric) -> usize {
@@ -778,7 +786,9 @@ fn ingest_claude_token(g: &mut AggregatorInner, metric: &Metric) -> usize {
     }
     let mut hits = 0;
     for dp in &sum.data_points {
-        let model = claude_metric_model(g, &dp.attributes);
+        let Some(model) = claude_metric_model(g, dp) else {
+            continue;
+        };
         let effort = string_attr(&dp.attributes, "effort")
             .map(str::to_string)
             .unwrap_or_default();
@@ -809,7 +819,9 @@ fn ingest_claude_cost(g: &mut AggregatorInner, metric: &Metric) -> usize {
     }
     let mut hits = 0;
     for dp in &sum.data_points {
-        let model = claude_metric_model(g, &dp.attributes);
+        let Some(model) = claude_metric_model(g, dp) else {
+            continue;
+        };
         let effort = string_attr(&dp.attributes, "effort")
             .map(str::to_string)
             .unwrap_or_default();
@@ -837,7 +849,7 @@ fn ingest_codex_token(g: &mut AggregatorInner, service: &str, metric: &Metric) -
         let model = string_attr(&dp.attributes, "model")
             .map(str::to_string)
             .unwrap_or_default();
-        let source_key = codex_token_source_key(&model);
+        let source_key = codex_token_source_key(service, &model);
         if g.codex_token_sources.get(&source_key) == Some(&CodexTokenSource::Logs) {
             continue;
         }
@@ -965,8 +977,8 @@ fn codex_session_for_attrs<'a>(
     g.codex_sessions.get(conversation_id)
 }
 
-fn codex_token_source_key(model: &str) -> String {
-    non_empty(model.to_string())
+fn codex_token_source_key(service: &str, model: &str) -> (String, String) {
+    (service.to_string(), non_empty(model.to_string()))
 }
 
 fn claude_usage_source_key(model: &str, effort: &str) -> ClaudeUsageKey {
@@ -1378,9 +1390,12 @@ fn is_delta_temporality(temporality: i32, metric_name: &str) -> bool {
     }
 }
 
+fn has_no_recorded_value(flags: u32) -> bool {
+    flags & DataPointFlags::NoRecordedValueMask as u32 != 0
+}
+
 fn number_value_as_u64(dp: &NumberDataPoint) -> u64 {
-    // 欠測マーカーの value は値が残っていても無視する。未知のフラグとは区別する。
-    if dp.flags & DataPointFlags::NoRecordedValueMask as u32 != 0 {
+    if has_no_recorded_value(dp.flags) {
         return 0;
     }
     match dp.value {
@@ -1391,7 +1406,7 @@ fn number_value_as_u64(dp: &NumberDataPoint) -> u64 {
 }
 
 fn number_value_as_f64(dp: &NumberDataPoint) -> f64 {
-    if dp.flags & DataPointFlags::NoRecordedValueMask as u32 != 0 {
+    if has_no_recorded_value(dp.flags) {
         return 0.0;
     }
     match dp.value {
@@ -1402,7 +1417,7 @@ fn number_value_as_f64(dp: &NumberDataPoint) -> f64 {
 }
 
 fn histogram_sum_as_u64(dp: &HistogramDataPoint) -> u64 {
-    if dp.flags & DataPointFlags::NoRecordedValueMask as u32 != 0 {
+    if has_no_recorded_value(dp.flags) {
         return 0;
     }
     match dp.sum {
@@ -2971,6 +2986,38 @@ mod tests {
     }
 
     #[test]
+    fn codex_token_sources_are_independent_for_app_server_and_tui() {
+        let agg = Aggregator::new();
+        let model = "test-model";
+        let logs = |service, input| {
+            make_log_req(
+                service,
+                "",
+                vec![
+                    kv_str("event.name", "codex.sse_event"),
+                    kv_str("event.kind", "response.completed"),
+                    kv_str("model", model),
+                    kv_str("input_token_count", input),
+                ],
+            )
+        };
+        let metrics = |service, input| {
+            make_metric_req(service, vec![codex_token_metric(model, "input", input)])
+        };
+
+        assert_eq!(
+            agg.ingest_metrics(&metrics(SERVICE_CODEX_APP_SERVER, 40.0)),
+            1
+        );
+        assert_eq!(agg.ingest_logs(&logs(SERVICE_CODEX_TUI, "100")), 1);
+
+        // 同じ service の重複分は、それぞれが選んだソースに従って無視する。
+        assert_eq!(agg.ingest_logs(&logs(SERVICE_CODEX_APP_SERVER, "40")), 0);
+        assert_eq!(agg.ingest_metrics(&metrics(SERVICE_CODEX_TUI, 100.0)), 0);
+        assert_eq!(agg.snapshot().agents[AGENT_CODEX].total.input_tokens, 140);
+    }
+
+    #[test]
     fn codex_request_count_and_duration_from_metrics() {
         let agg = Aggregator::new();
         let req = make_metric_req(
@@ -3707,6 +3754,45 @@ mod tests {
         assert_eq!(snapshot.agents[AGENT_CODEX].total.input_tokens, 7);
         assert_eq!(snapshot.agents[AGENT_CODEX].total.request_count, 0);
         assert_eq!(snapshot.agents[AGENT_CODEX].total.duration_ms, 0);
+    }
+
+    #[test]
+    fn claude_missing_metric_points_do_not_rename_existing_buckets() {
+        for mut metric in [
+            claude_token_metric("test-model[1m]", "high", "input", 9),
+            claude_cost_metric("test-model[1m]", "high", 9.0),
+        ] {
+            let agg = Aggregator::new();
+            let log = make_log_req(
+                SERVICE_CLAUDE,
+                "claude_code.api_request",
+                vec![
+                    kv_str("model", "test-model"),
+                    kv_str("effort", "high"),
+                    kv_int("input_tokens", 5),
+                ],
+            );
+            agg.ingest_logs(&log);
+            let Some(MetricData::Sum(sum)) = metric.data.as_mut() else {
+                unreachable!();
+            };
+            sum.data_points[0].flags = DataPointFlags::NoRecordedValueMask as u32;
+            assert_eq!(
+                agg.ingest_metrics(&make_metric_req(SERVICE_CLAUDE, vec![metric])),
+                0
+            );
+
+            agg.ingest_logs(&log);
+            let snapshot = agg.snapshot();
+            let agent = &snapshot.agents[AGENT_CLAUDE];
+            assert_eq!(agent.buckets.len(), 1);
+            assert_eq!(
+                agent.buckets["anthropic/test-model/high"]
+                    .stats
+                    .input_tokens,
+                10
+            );
+        }
     }
 
     #[test]

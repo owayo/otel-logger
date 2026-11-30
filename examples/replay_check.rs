@@ -2,9 +2,9 @@
 //!
 //! JSONL の各行は `{"kind":"logs|metrics|traces", "resourceLogs|resourceMetrics|resourceSpans":[...]}`
 //! というフラット構造なので、`kind` を取り除いた残りを OTLP export request として復元する。
-//! 到着順を保ったまま再生するため、順序依存の二重計上バグをそのまま再現できる。
+//! 保存順に再生するため、稼働中と同じ順序で集計できる。
 //!
-//! Usage / 使い方:
+//! 使い方
 //!   cargo run --release --example replay_check -- <file.jsonl> [more.jsonl ...]
 
 use std::env;

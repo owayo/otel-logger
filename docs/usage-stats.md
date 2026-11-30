@@ -11,7 +11,7 @@ Codex token usage is deduplicated across the two shapes Codex emits: current loc
 | Agent       | tokens & cost                                            | request_count                       | duration                           | metadata                                                         |
 |-------------|----------------------------------------------------------|-------------------------------------|------------------------------------|------------------------------------------------------------------|
 | claude-code | metrics `claude_code.token.usage` + `claude_code.cost.usage` | log `claude_code.api_request`         | log `claude_code.api_request.duration_ms` | —                                                                |
-| codex       | first source per model: log `codex.sse_event` / `response.completed` or metric `codex.turn.token_usage` (Histogram, `total` ignored) | metric `codex.conversation.turn.count` | metric `codex.turn.e2e_duration_ms` | log/span event `codex.conversation_starts` for `provider`/`effort` |
+| codex       | first source per service and model: log `codex.sse_event` / `response.completed` or metric `codex.turn.token_usage` (Histogram, `total` ignored) | metric `codex.conversation.turn.count` | metric `codex.turn.e2e_duration_ms` | log/span event `codex.conversation_starts` for `provider`/`effort` |
 
 ## Claude Code
 
@@ -19,9 +19,9 @@ Anthropic logs strip variant suffixes from `model` (e.g. `claude-opus-4-7`) whil
 
 ## Codex
 
-Supported Codex processes are recognised via `service.name`: TUI (`codex_cli_rs`), Exec (`codex_exec`), Apps Server (`codex-app-server`, Codex 0.140.0+), MCP Server (`codex_mcp_server`), Desktop (`Codex Desktop`), and Exec Server (`codex-exec-server`). Desktop sends SSE completion logs and turn metrics; their token usage is counted once through the same source selection as CLI telemetry. Apps Server emits usage through logs / traces rather than `codex.turn.*` metrics. Exec Server was observed emitting operational traces without usage, which are forwarded by the proxy but do not change usage totals.
+Supported Codex processes are recognised via `service.name`: TUI (`codex_cli_rs`), Exec (`codex_exec`), Apps Server (`codex-app-server`, Codex 0.140.0+), MCP Server (`codex_mcp_server`), Desktop (`Codex Desktop`), and Exec Server (`codex-exec-server`). Desktop and recent Apps Server builds emit SSE completion logs and turn metrics. Exec Server was observed emitting operational traces without usage, which are forwarded by the proxy but do not change usage totals.
 
-Codex emits both SSE completion logs and turn token metrics for the same usage. `otel-logger` accepts the first token source observed for each model (the first SSE `response.completed` log or `codex.turn.token_usage` metric) and ignores the other source for that model's token counters to avoid double-counting. Real local logs contain both arrival orders; when metrics arrived first, their per-class totals exactly matched the later SSE values. WebSocket `response.completed` events without usage are not counted as separate usage.
+Codex emits both SSE completion logs and turn token metrics for the same usage. For each pair of `service.name` and model, `otel-logger` uses the first token source it observes (an SSE `response.completed` log or a `codex.turn.token_usage` metric). This counts each service's usage once and lets different services use the same model with independent token sources. WebSocket `response.completed` events without usage are not counted as separate usage.
 
 `tool_token_count` is not added because it overlaps the other token classes. `cache_write_token_count` in SSE logs and the metric token type `cache_write_input` both contribute to `cache_creation_tokens`. Real logs also include tool-only `response.completed` events where `input_token_count == tool_token_count` and output/cache-read/cache-write/reasoning are all zero; Codex excludes those from turn metrics and `handle_responses` span usage, so `otel-logger` does not count them as token usage. An otherwise tool-only-shaped completion with positive cache-write usage remains counted. This was verified against a real CI log (Codex 0.150.1, two conversations, 27 SSE completions): the SSE totals minus the tool-only events matched `codex.turn.token_usage` exactly for every token class (input 1,513,467 / output 17,618 / cached_input 1,316,096 / reasoning_output 9,550 / cache_write_input 0), so either arrival order produces the same cumulative numbers.
 
@@ -41,7 +41,7 @@ Provider and effort are resolved independently. When the provider arrives first,
 
 ## Counter safety
 
-- Metric points with the `NoRecordedValue` flag are missing-data markers. Their values are excluded from totals and do not select a token source; the received payload remains unchanged in JSONL. Other flag bits do not suppress recorded values.
+- Metric points with the `NoRecordedValue` flag leave totals, token source selection, and Claude model names unchanged. JSONL retains the received payload. Other flag bits do not suppress recorded values.
 - Provider/model/effort values are kept dynamically instead of using a model allowlist, so newly introduced identifiers such as `gpt-5.6-terra` and Fable are retained losslessly; `/` and `%` inside components remain collision-free
 - Non-finite or out-of-range numeric attributes and metric values (`NaN`, `±Infinity`, huge `double`s) on tokens, durations and cost are rejected at parse time so untrusted telemetry sources cannot poison cumulative counters with saturated `i64::MAX` / `u64::MAX` or `cost_usd=inf`
 - Cumulative counters use saturating arithmetic, so repeated extreme batches cannot wrap token totals or turn cost into `Infinity`

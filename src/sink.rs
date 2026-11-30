@@ -59,6 +59,15 @@ impl TelemetryRecord {
             TelemetryRecord::Logs(_) => "logs",
         }
     }
+
+    fn ingest(&self, aggregator: &Aggregator) -> bool {
+        let samples = match self {
+            Self::Logs(req) => aggregator.ingest_logs(req),
+            Self::Traces(req) => aggregator.ingest_traces(req),
+            Self::Metrics(req) => aggregator.ingest_metrics(req),
+        };
+        samples != 0
+    }
 }
 
 /// JSONL 出力 backend。追記専用ファイルか日次ローテーション付き directory writer のどちらか。
@@ -105,7 +114,7 @@ impl RotatedWriter {
 }
 
 impl JsonlWriter {
-    fn write_line(&self, line: &[u8]) -> Result<()> {
+    fn append_then<T>(&self, line: &[u8], after_append: impl FnOnce() -> T) -> Result<T> {
         // 永続化失敗を上位で 5xx に変換する以上、ACK 時点で改行まで最低限
         // kernel に渡しておく必要がある。fsync まで毎 batch で待つと throughput が落ちるため
         // ここでは書き込み完了まで待ち、disk への確定は graceful shutdown 時の sync_all に任せる。
@@ -113,14 +122,14 @@ impl JsonlWriter {
             Self::File(m) => {
                 let mut g = lock_recovering(m);
                 g.append(line).context("append JSONL line")?;
-                Ok(())
+                Ok(after_append())
             }
             Self::Roller(w) => {
                 w.cleanup_if_day_changed();
                 let mut g = lock_recovering(&w.roller);
                 g.write_all(line).context("append JSONL line (rotated)")?;
                 g.flush().context("flush JSONL line (rotated)")?;
-                Ok(())
+                Ok(after_append())
             }
             #[cfg(test)]
             Self::Fail => anyhow::bail!("forced JSONL failure"),
@@ -852,26 +861,22 @@ impl Sink {
     }
 
     async fn record_admitted(&self, record: TelemetryRecord) -> Result<()> {
-        if self.inner.file.is_some() {
+        let (record, samples_present) = if self.inner.file.is_some() {
+            let kind = record.kind();
             let result = self
-                .write_jsonl(&record)
+                .persist_and_ingest(record)
                 .await
-                .with_context(|| format!("persist {} batch to JSONL", record.kind()));
+                .with_context(|| format!("persist {kind} batch to JSONL"));
             let mut health = lock_recovering(&self.inner.jsonl_health);
             let report = match &result {
-                Ok(()) => health.on_success(Instant::now()),
+                Ok(_) => health.on_success(Instant::now()),
                 Err(_) => health.on_failure(Instant::now()),
             };
             log_jsonl_health(&report, result.as_ref().err());
-            result?;
-        }
-
-        // JSONL 永続化が成功した batch だけを集計する。失敗時は exporter が retry するため、
-        // 先に集計すると同じ payload を二重計上してしまう。
-        let samples_present = match &record {
-            TelemetryRecord::Logs(req) => self.inner.aggregator.ingest_logs(req) > 0,
-            TelemetryRecord::Traces(req) => self.inner.aggregator.ingest_traces(req) > 0,
-            TelemetryRecord::Metrics(req) => self.inner.aggregator.ingest_metrics(req) > 0,
+            result?
+        } else {
+            let samples_present = record.ingest(&self.inner.aggregator);
+            (record, samples_present)
         };
         let want_summary = samples_present && self.inner.summary_enabled;
 
@@ -889,16 +894,17 @@ impl Sink {
         Ok(())
     }
 
-    async fn write_jsonl(&self, record: &TelemetryRecord) -> Result<()> {
+    async fn persist_and_ingest(&self, record: TelemetryRecord) -> Result<(TelemetryRecord, bool)> {
         // 非有限の double を `null` に潰さず保存する (proto_json の説明を参照)。
-        let mut line = crate::proto_json::to_vec(record).context("serialize telemetry to JSON")?;
+        let mut line = crate::proto_json::to_vec(&record).context("serialize telemetry to JSON")?;
         line.push(b'\n');
         let inner = Arc::clone(&self.inner);
-        tokio::task::spawn_blocking(move || -> Result<()> {
-            if let Some(writer) = inner.file.as_ref() {
-                writer.write_line(&line)?;
-            }
-            Ok(())
+        tokio::task::spawn_blocking(move || {
+            let writer = inner.file.as_ref().context("JSONL writer is disabled")?;
+            // 追記成功後、ファイルのロックを保持したまま集計する。追記と集計を別々に
+            // 順序づけると、並行受信で live 集計と保存済み JSONL の再生結果がずれる。
+            let samples_present = writer.append_then(&line, || record.ingest(&inner.aggregator))?;
+            Ok((record, samples_present))
         })
         .await
         .context("join JSONL write task")?
@@ -2306,7 +2312,7 @@ mod tests {
         permissions.set_readonly(true);
         std::fs::set_permissions(&archived, permissions).unwrap();
         let jsonl = JsonlWriter::Roller(Box::new(open_rotated_sync(dir.path(), 3650).unwrap()));
-        jsonl.write_line(b"{}\n").unwrap();
+        jsonl.append_then(b"{}\n", || ()).unwrap();
         jsonl
             .flush()
             .expect("過去ファイルを書き込み用に開き直さない");
@@ -2324,6 +2330,39 @@ mod tests {
                 .flush()
                 .expect("rename 後も所有する handle で同期する");
         }
+    }
+
+    #[test]
+    fn jsonl_append_keeps_the_writer_locked_until_after_ingestion() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("otel-logger.jsonl");
+        let writer = StdMutex::new(open_log_file_sync(&path).unwrap());
+        let jsonl = JsonlWriter::File(writer);
+        let JsonlWriter::File(writer) = &jsonl else {
+            unreachable!();
+        };
+        jsonl
+            .append_then(b"{}\n", || {
+                assert_eq!(std::fs::read(&path).unwrap(), b"{}\n");
+                assert!(matches!(
+                    writer.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+            })
+            .unwrap();
+
+        let jsonl = JsonlWriter::Roller(Box::new(open_rotated_sync(dir.path(), 10).unwrap()));
+        let JsonlWriter::Roller(writer) = &jsonl else {
+            unreachable!();
+        };
+        jsonl
+            .append_then(b"{}\n", || {
+                assert!(matches!(
+                    writer.roller.try_lock(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+            })
+            .unwrap();
     }
 
     #[tokio::test]

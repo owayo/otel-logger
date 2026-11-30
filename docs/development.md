@@ -29,13 +29,19 @@ Run `make` to list every target. Releases are published from GitHub Actions (**A
 
 ## Replaying saved telemetry
 
-Replay saved JSONL back through the aggregator and print the resulting totals. This verifies aggregation against real telemetry without starting a server, and preserves arrival order so ordering-dependent double-counting bugs show up.
+Replay saved JSONL through the aggregator and print the resulting totals. The replay uses the order of the lines in the file, which is also the order the running server uses to aggregate successfully saved batches.
 
 ```bash
 mise exec -- cargo run --release --locked --example replay_check -- otel-logger.jsonl
 ```
 
 Decode failures are reported on stderr and produce a nonzero exit status. Totals from valid batches are still printed for diagnosis; a successful verification requires zero failures. Read errors also return a nonzero status.
+
+## Real-log verification (2026-12-01)
+
+Replayed all 6,810 and 9,911 batches from the November 29–30 local captures and 201 batches from a successful CI job. All decoded successfully. Independently calculated token, cost, request count, and duration totals matched the replay. Each agent's total also matched the sum of its buckets.
+
+The CI capture contained Claude Code 2.1.332 and Codex 0.172.0. The 35 Claude API request logs matched the corresponding token and cost metrics. The 51 Codex SSE completions matched the turn token metrics across all token classes after excluding four tool-only completions. The local capture also confirmed that Apps Server 0.171.0-alpha.13.2 sends both SSE completions and turn metrics. Five SSE completions contributed token usage, which matched the turn token metrics.
 
 ## Real-log verification (2026-11-12)
 

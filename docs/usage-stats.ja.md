@@ -11,7 +11,7 @@ Codex の token usage は Codex が出す 2 つの形を重複排除して集計
 | エージェント | tokens & cost                                              | request_count                       | duration                              | メタデータ                                                       |
 |--------------|------------------------------------------------------------|-------------------------------------|---------------------------------------|------------------------------------------------------------------|
 | claude-code  | metrics `claude_code.token.usage` + `claude_code.cost.usage` | log `claude_code.api_request`         | log `claude_code.api_request.duration_ms` | —                                                                |
-| codex        | model ごとの最初の source: log `codex.sse_event` / `response.completed` または metric `codex.turn.token_usage` (Histogram、`total` は無視) | metric `codex.conversation.turn.count` | metric `codex.turn.e2e_duration_ms`     | log/span event `codex.conversation_starts` (`provider`/`effort` 補完) |
+| codex        | サービスとモデルの組ごとに最初に届いた log `codex.sse_event` / `response.completed` または metric `codex.turn.token_usage` (Histogram、`total` は無視) | metric `codex.conversation.turn.count` | metric `codex.turn.e2e_duration_ms`     | log/span event `codex.conversation_starts` (`provider`/`effort` 補完) |
 
 ## Claude Code
 
@@ -19,9 +19,9 @@ Anthropic のログは `model` のサフィックス (`[1m]` 等) を落とす�
 
 ## Codex
 
-`service.name` で TUI (`codex_cli_rs`) / Exec (`codex_exec`) / Apps Server (`codex-app-server`、Codex 0.140.0+) / MCP Server (`codex_mcp_server`) / Desktop (`Codex Desktop`) / Exec Server (`codex-exec-server`) を Codex として認識します。Desktop は SSE 完了ログと turn metrics を送り、CLI と同じ source 選択で token usage を一度だけ計上します。Apps Server の usage は `codex.turn.*` metrics ではなく logs / traces から届きます。実ログで確認した Exec Server の運用トレースは proxy 転送の対象ですが、使用量の累計には加算しません。
+`service.name` で TUI (`codex_cli_rs`) / Exec (`codex_exec`) / Apps Server (`codex-app-server`、Codex 0.140.0+) / MCP Server (`codex_mcp_server`) / Desktop (`Codex Desktop`) / Exec Server (`codex-exec-server`) を Codex として認識します。Desktop と最近の Apps Server は SSE 完了ログと turn metrics を送ります。実ログで確認した Exec Server の運用トレースは proxy 転送の対象です。
 
-Codex は同じ usage を SSE 完了ログと turn token metrics の両方で送るため、`otel-logger` は model ごとに最初に観測した token source (SSE `response.completed` ログか `codex.turn.token_usage` metric) を採用し、その model ではもう一方の token counter を二重計上防止のため無視します。ローカル実ログでは SSE 先着と metric 先着の両方があり、metric 先着時も後着 SSE と token 種別ごとの合計が完全一致することを確認しています。usage を持たない WebSocket `response.completed` は、別 usage として加算しません。
+Codex の同じ使用量は、SSE 完了ログと turn token metrics の両方で届きます。`otel-logger` は `service.name` とモデルの組ごとに、最初に届いた SSE `response.completed` ログか `codex.turn.token_usage` metric の片方を採用します。同じモデルを複数のサービスで使う場合も、各サービスの使用量を計上できます。usage を持たない WebSocket `response.completed` は集計対象外です。
 
 `tool_token_count` は他の token 種別と重複するため加算しません。SSE ログの `cache_write_token_count` と metric の token type `cache_write_input` は、どちらも `cache_creation_tokens` に集計します。実ログでは `input_token_count == tool_token_count` かつ output/cache-read/cache-write/reasoning がすべて 0 の tool-only `response.completed` が turn metrics / `handle_responses` span usage から除外されているため、`otel-logger` でも token usage としては数えません。ただし、同じ形でも cache write が 1 以上なら実 usage として集計します。この扱いは実際の CI ログ (Codex 0.150.1、2 conversation / SSE 完了 27 件) で検証済みで、SSE 合計から tool-only 分を差し引いた値が `codex.turn.token_usage` metric と全 token 種別で完全一致しました (input 1,513,467 / output 17,618 / cached_input 1,316,096 / reasoning_output 9,550 / cache_write_input 0)。そのため、SSE 先着でも metric 先着でも累計は同じ値になります。
 
@@ -41,7 +41,7 @@ provider と effort は独立して補完します。provider が先に判明し
 
 ## カウンタの保護
 
-- `NoRecordedValue` フラグ付きの metric point は欠測を表すため、値を累計へ加算せず、token source の選択にも使わない。受信した payload は JSONL にそのまま保存する。他のフラグだけが立っている場合は、値を通常どおり集計する
+- `NoRecordedValue` フラグ付きの metric point は欠測を表す。累計、token source の選択、Claude のモデル名の補完は欠測点を除いて行う。受信した payload は JSONL にそのまま保存する
 - provider/model/effort を固定 allowlist で制限せず動的に保持するため、`gpt-5.6-terra` や Fable のような新しい識別子も lossless に記録する。component 内に `/` や `%` が含まれても別バケットと衝突しない
 - token / duration / cost の属性値や metric 値に NaN / Infinity / 範囲外の巨大な double が混入しても、parse 時点で弾いて累計を破壊しない (信頼できない telemetry source からの `i64::MAX` / `u64::MAX` 飽和値や `cost_usd=inf` の混入を防ぐ)
 - 累計 counter は saturating arithmetic で加算し、極端な batch が繰り返されても token 合計の wrap や `cost_usd=inf` を起こさない
