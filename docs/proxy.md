@@ -102,6 +102,8 @@ Per-route counters are exposed at `GET /stats`:
 
 `queue_depth` is the route's actual bounded-channel occupancy at snapshot time. It is derived directly from Tokio channel capacity, so concurrent receive operations cannot make the counter wrap or report a stale manually maintained value.
 
+`queue-capacity` limits the number of batches queued per route. While an upstream is slow or unavailable, queued memory depends on both the number and size of those batches.
+
 ## Phase B — crash-safe outbox (planned)
 
 The current implementation (Phase A) keeps every payload in JSONL, but a crash mid-forward can leave in-flight batches un-forwarded. Phase B will track the JSONL byte offset per route and catch up on restart, so that no payload is lost even across restarts. `--proxy-checkpoint-dir` is reserved for that follow-up work.

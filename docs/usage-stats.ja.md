@@ -21,7 +21,7 @@ Anthropic のログは `model` のサフィックス (`[1m]` 等) を落とす�
 
 `service.name` で TUI (`codex_cli_rs`) / Exec (`codex_exec`) / Apps Server (`codex-app-server`、Codex 0.140.0+) / MCP Server (`codex_mcp_server`) / Desktop (`Codex Desktop`) / Exec Server (`codex-exec-server`) を Codex として認識します。Desktop と最近の Apps Server は SSE 完了ログと turn metrics を送ります。実ログで確認した Exec Server の運用トレースは proxy 転送の対象です。
 
-Codex の同じ使用量は、SSE 完了ログと turn token metrics の両方で届きます。`otel-logger` は `service.name` とモデルの組ごとに、最初に届いた SSE `response.completed` ログか `codex.turn.token_usage` metric の片方を採用します。同じモデルを複数のサービスで使う場合も、各サービスの使用量を計上できます。usage を持たない WebSocket `response.completed` は集計対象外です。
+Codex の同じ使用量は、SSE 完了ログと turn token metrics の両方で届きます。`otel-logger` は `service.name` とモデルの組ごとに、最初に届いた SSE `response.completed` ログか `codex.turn.token_usage` metric の片方を採用します。サービス名が異なれば、同じモデルでも個別に選びます。同じサービス名とモデルを使う複数のインスタンスは、ソースの選択を共有します。実ログで確認した WebSocket の `response.completed` にはトークン数が含まれていませんでした。
 
 `tool_token_count` は他の token 種別と重複するため加算しません。SSE ログの `cache_write_token_count` と metric の token type `cache_write_input` は、どちらも `cache_creation_tokens` に集計します。実ログでは `input_token_count == tool_token_count` かつ output/cache-read/cache-write/reasoning がすべて 0 の tool-only `response.completed` が turn metrics / `handle_responses` span usage から除外されているため、`otel-logger` でも token usage としては数えません。ただし、同じ形でも cache write が 1 以上なら実 usage として集計します。この扱いは実際の CI ログ (Codex 0.150.1、2 conversation / SSE 完了 27 件) で検証済みで、SSE 合計から tool-only 分を差し引いた値が `codex.turn.token_usage` metric と全 token 種別で完全一致しました (input 1,513,467 / output 17,618 / cached_input 1,316,096 / reasoning_output 9,550 / cache_write_input 0)。そのため、SSE 先着でも metric 先着でも累計は同じ値になります。
 
@@ -41,11 +41,11 @@ provider と effort は独立して補完します。provider が先に判明し
 
 ## カウンタの保護
 
-- `NoRecordedValue` フラグ付きの metric point は欠測を表す。累計、token source の選択、Claude のモデル名の補完は欠測点を除いて行う。受信した payload は JSONL にそのまま保存する
+- `NoRecordedValue` フラグ付きの metric point は欠測を表す。累計、token source の選択、Claude のモデル名の補完は欠測点を除いて行う。ほかのフラグだけが立った点は通常どおり集計する。受信した payload は JSONL にそのまま保存する
 - provider/model/effort を固定 allowlist で制限せず動的に保持するため、`gpt-5.6-terra` や Fable のような新しい識別子も lossless に記録する。component 内に `/` や `%` が含まれても別バケットと衝突しない
 - token / duration / cost の属性値や metric 値に NaN / Infinity / 範囲外の巨大な double が混入しても、parse 時点で弾いて累計を破壊しない (信頼できない telemetry source からの `i64::MAX` / `u64::MAX` 飽和値や `cost_usd=inf` の混入を防ぐ)
 - 累計 counter は saturating arithmetic で加算し、極端な batch が繰り返されても token 合計の wrap や `cost_usd=inf` を起こさない
-- 累計使用量は JSONL 永続化に成功してから更新するため、retry された batch を二重計上しない
+- JSONL が有効な場合、追記に成功したバッチを累計に加える。保存済みバッチの ACK が失われて再送されると、使用量が二重に計上されることがある
 
 ## `GET /stats` (常時有効)
 

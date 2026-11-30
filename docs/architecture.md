@@ -45,7 +45,7 @@ The 32 MiB limit bounds one request, not the whole process. A gzip body grows to
 
 - JSON Lines are written to one append-only file or to daily-rotated files. Daily files are `fsync`'d through their owned handles before rotation, and the current file on graceful shutdown. Existing archives are not reopened
 - Persistence failures surface as HTTP `503 Service Unavailable` / gRPC `Status::unavailable` so OTLP exporters can retry instead of silently dropping payloads. OTLP treats `500` and `Internal` as non-retryable, so those codes would make exporters drop the batch
-- Usage totals are updated only after JSONL persistence succeeds, so retried batches are not counted twice
+- With JSONL enabled, each batch enters the totals after its append succeeds. If the exporter retries after losing the ACK for a saved batch, the retry can add another JSONL line and count the same usage again
 - Each batch, including its newline, is written to the kernel before ACK; failed partial appends are truncated back to the batch start. If rollback fails, subsequent writes are rejected until rollback succeeds
 - On open, an incomplete tail after the last newline is removed before new records are appended. Such a batch was never acknowledged. Keep one receiver process per log sink
 - Daily JSONL and pretty files use the local calendar date at each write, including after several idle days

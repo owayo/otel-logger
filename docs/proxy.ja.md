@@ -102,6 +102,8 @@ route ごとの送信累計は `GET /stats` の `proxy` フィールドで観測
 
 `queue_depth` は snapshot 時点における route の bounded channel の実占有数です。Tokio channel の capacity から直接算出するため、送受信が並行しても手動カウンタの underflow や古い値は返しません。
 
+`queue-capacity` は転送先ごとの待機バッチ数の上限です。転送先の応答が遅いときや停止中にキューが使うメモリは、待機バッチの数とサイズで変わります。
+
 ## Phase B (今後の予定) — crash-safe outbox
 
 現行 (Phase A) は「JSONL には確実に残るが、process crash 時に in-flight batch が転送されない可能性がある」段階です。Phase B では JSONL の byte-offset を per-route checkpoint として保持し、起動時に catch-up 走査して欠測ゼロを厳密に担保する予定です。このため `--proxy-checkpoint-dir` フラグ・checkpoint ディレクトリの配置場所は先行して用意されています。
