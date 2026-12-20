@@ -68,16 +68,16 @@ cargo install --git https://github.com/owayo/otel-logger --locked
 
 ### GitHub Releases から
 
-[Releases](https://github.com/owayo/otel-logger/releases/latest) から自分の環境のアーカイブを取得して展開し、`otel-logger` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS` も添付しています。
+[Releases](https://github.com/owayo/otel-logger/releases/latest) から自分の環境のアーカイブを取得して展開し、`otel-logger` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
 
 | プラットフォーム | ファイル |
 |---|---|
-| Linux (x86_64) | `otel-logger-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux (x86_64, musl) | `otel-logger-x86_64-unknown-linux-musl.tar.gz` |
-| Linux (ARM64) | `otel-logger-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS (Intel) | `otel-logger-x86_64-apple-darwin.tar.gz` |
-| macOS (Apple Silicon) | `otel-logger-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `otel-logger-x86_64-pc-windows-msvc.zip` |
+| Linux (x86_64, GNU) | `otel-logger-<版>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (x86_64, musl) | `otel-logger-<版>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux (ARM64, GNU) | `otel-logger-<版>-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux (ARM64, musl) | `otel-logger-<版>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS (Apple Silicon) | `otel-logger-<版>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `otel-logger-<版>-x86_64-pc-windows-msvc.zip` |
 
 macOS でブラウザから取得した場合は、実行の前に隔離属性を外します: `xattr -d com.apple.quarantine otel-logger`。
 

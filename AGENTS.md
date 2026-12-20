@@ -8,7 +8,7 @@
 - Rust 2024 edition / MSRV 1.99.1 の CLI + library project として扱う。Rust の版は `mise.toml` が正で、Cargo.toml の `rust-version` と Dockerfile のベースイメージも同じ版にそろえる。
 - 変更前に `astro-sight context --dir . --git`、変更後に `astro-sight impact --dir . --git` を実行する。
 - code identifier の利用箇所を探す場合は `grep` / `rg` ではなく `astro-sight refs` を使う。
-- `CLAUDE.md` は `AGENTS.md` への symlink なので直接編集しない。
+- 開発手順や規約が変わったら、`AGENTS.md` の該当箇所を更新する。
 
 ## よく使う検証
 

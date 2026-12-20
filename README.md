@@ -68,16 +68,16 @@ cargo install --git https://github.com/owayo/otel-logger --locked
 
 ### From GitHub Releases
 
-Download the archive for your platform from [Releases](https://github.com/owayo/otel-logger/releases/latest), extract it, and put `otel-logger` on your `PATH`. Each release also includes `SHA256SUMS` for checking the downloads.
+Download the archive for your platform from [Releases](https://github.com/owayo/otel-logger/releases/latest), extract it, and put `otel-logger` on your `PATH`. Each release also includes `SHA256SUMS-<version>.txt` for checking the downloads.
 
 | Platform | Archive |
 |---|---|
-| Linux (x86_64) | `otel-logger-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux (x86_64, musl) | `otel-logger-x86_64-unknown-linux-musl.tar.gz` |
-| Linux (ARM64) | `otel-logger-aarch64-unknown-linux-gnu.tar.gz` |
-| macOS (Intel) | `otel-logger-x86_64-apple-darwin.tar.gz` |
-| macOS (Apple Silicon) | `otel-logger-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `otel-logger-x86_64-pc-windows-msvc.zip` |
+| Linux (x86_64, GNU) | `otel-logger-<version>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (x86_64, musl) | `otel-logger-<version>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux (ARM64, GNU) | `otel-logger-<version>-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux (ARM64, musl) | `otel-logger-<version>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS (Apple Silicon) | `otel-logger-<version>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `otel-logger-<version>-x86_64-pc-windows-msvc.zip` |
 
 On macOS, if you downloaded the archive with a browser, remove the quarantine attribute before running it: `xattr -d com.apple.quarantine otel-logger`.
 
