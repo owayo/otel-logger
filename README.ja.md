@@ -49,6 +49,10 @@
 
 設計の詳細 (リクエストの上限、人が読める出力の writer、配送の保証): [docs/architecture.ja.md](docs/architecture.ja.md)
 
+## 動作環境
+
+Linux (x86_64 / ARM64、GNU または musl)、macOS (Apple Silicon)、Windows (x86_64) に対応しています。既定では OTLP/gRPC 用に TCP ポート `4317`、OTLP/HTTP 用に `4318` を使います。
+
 ## インストール
 
 <!-- standard:install:start -->
@@ -68,16 +72,16 @@ cargo install --git https://github.com/owayo/otel-logger --locked
 
 ### GitHub Releases から
 
-[Releases](https://github.com/owayo/otel-logger/releases/latest) から自分の環境のアーカイブを取得して展開し、`otel-logger` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<版>.txt` も添付しています。
+[Releases](https://github.com/owayo/otel-logger/releases/latest) から自分の環境のアーカイブを取得して展開し、`otel-logger` を `PATH` の通った場所に置きます。各リリースには、取得したファイルを確かめるための `SHA256SUMS-<バージョン>.txt` も添付しています。
 
 | プラットフォーム | ファイル |
 |---|---|
-| Linux (x86_64, GNU) | `otel-logger-<版>-x86_64-unknown-linux-gnu.tar.gz` |
-| Linux (x86_64, musl) | `otel-logger-<版>-x86_64-unknown-linux-musl.tar.gz` |
-| Linux (ARM64, GNU) | `otel-logger-<版>-aarch64-unknown-linux-gnu.tar.gz` |
-| Linux (ARM64, musl) | `otel-logger-<版>-aarch64-unknown-linux-musl.tar.gz` |
-| macOS (Apple Silicon) | `otel-logger-<版>-aarch64-apple-darwin.tar.gz` |
-| Windows (x86_64) | `otel-logger-<版>-x86_64-pc-windows-msvc.zip` |
+| Linux (x86_64, GNU) | `otel-logger-<バージョン>-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux (x86_64, musl) | `otel-logger-<バージョン>-x86_64-unknown-linux-musl.tar.gz` |
+| Linux (ARM64, GNU) | `otel-logger-<バージョン>-aarch64-unknown-linux-gnu.tar.gz` |
+| Linux (ARM64, musl) | `otel-logger-<バージョン>-aarch64-unknown-linux-musl.tar.gz` |
+| macOS (Apple Silicon) | `otel-logger-<バージョン>-aarch64-apple-darwin.tar.gz` |
+| Windows (x86_64) | `otel-logger-<バージョン>-x86_64-pc-windows-msvc.zip` |
 
 macOS でブラウザから取得した場合は、実行の前に隔離属性を外します: `xattr -d com.apple.quarantine otel-logger`。
 
@@ -240,36 +244,9 @@ otel-logger \
 
 route ごとに resource 属性の完全一致条件を指定し、転送する metric point の属性だけを置換・削除できます。プロファイルの目印を付けたクライアントだけを転送し、JSONL には元の payload を残せます。[プロファイル別の転送例](docs/proxy.ja.md#プロファイルを指定したクライアントの-metrics-だけを転送する)を参照してください。
 
-## 開発
+## 関連資料
 
-<!-- standard:dev:start -->
-[mise](https://mise.jdx.dev/) が必要です。ツールの版は `mise.toml` で固定しています。
-
-```bash
-make setup   # ツールチェーン (mise) と依存を取得する
-make ci      # CI と同じ検査 (書き換えない)
-```
-
-| コマンド | 説明 |
-|---|---|
-| `make setup` | ツールチェーン (mise) と依存を取得する |
-| `make build` | デバッグ版をビルドする |
-| `make release` | リリース版をビルドする |
-| `make run` | デバッグ版を実行する (引数は ARGS="...") |
-| `make test` | テストを実行する |
-| `make lint` | clippy を警告ゼロで通す |
-| `make fmt` | コードを整形する (書き換える) |
-| `make fmt-check` | 整形済みかを確かめる (書き換えない) |
-| `make check` | 整形と静的検査 (書き換えない) |
-| `make ci` | CI と同じ検査 (書き換えない) |
-| `make install` | リリース版を INSTALL_PATH (既定 /usr/local/bin) に入れる |
-| `make uninstall` | INSTALL_PATH から取り除く |
-| `make clean` | ビルド成果物を消す |
-
-`make` でターゲットの一覧を表示します。リリースは GitHub Actions で行います (**Actions → Release → Run workflow**)。
-<!-- standard:dev:end -->
-
-保存した JSONL を集計器で再生する手順、依存の監査、Docker のターゲット: [docs/development.ja.md](docs/development.ja.md)
+[開発ガイド](docs/development.ja.md)では、ビルドとテスト、保存した JSONL の再生、依存関係の監査、Docker の操作を説明します。
 
 ## ライセンス
 

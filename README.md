@@ -49,6 +49,10 @@ By default it does **not** forward to Jaeger/Honeycomb/etc. — the goal is to c
 
 Design details (request limits, the human-readable writers, delivery guarantees): [docs/architecture.md](docs/architecture.md)
 
+## Requirements
+
+The binaries run on Linux (x86_64 or ARM64, GNU or musl), macOS (Apple Silicon) and Windows (x86_64). By default the receiver listens on TCP ports `4317` for OTLP/gRPC and `4318` for OTLP/HTTP.
+
 ## Installation
 
 <!-- standard:install:start -->
@@ -240,36 +244,9 @@ Routing, retries, the TOML form and per-route counters: [docs/proxy.md](docs/pro
 
 Routes can require exact string resource attributes and rewrite or remove attributes on forwarded metric points. This lets clients opt in with a profile marker while local JSONL keeps the original payload. See the [profile routing example](docs/proxy.md#forward-metrics-from-an-opted-in-profile).
 
-## Development
+## Further reading
 
-<!-- standard:dev:start -->
-Requires [mise](https://mise.jdx.dev/). Tool versions are pinned in `mise.toml`.
-
-```bash
-make setup   # Install the toolchain (mise) and dependencies
-make ci      # Run the same checks as CI (no changes)
-```
-
-| Command | Description |
-|---|---|
-| `make setup` | Install the toolchain (mise) and dependencies |
-| `make build` | Build a debug binary |
-| `make release` | Build a release binary |
-| `make run` | Run the debug binary (arguments via ARGS="...") |
-| `make test` | Run the tests |
-| `make lint` | Run clippy with warnings as errors |
-| `make fmt` | Format the code (rewrites files) |
-| `make fmt-check` | Check the formatting (no changes) |
-| `make check` | Run fmt-check and lint (no changes) |
-| `make ci` | Run the same checks as CI (no changes) |
-| `make install` | Install the release binary to INSTALL_PATH (default /usr/local/bin) |
-| `make uninstall` | Remove the binary from INSTALL_PATH |
-| `make clean` | Remove build artifacts |
-
-Run `make` to list every target. Releases are published from GitHub Actions (**Actions → Release → Run workflow**).
-<!-- standard:dev:end -->
-
-Replaying saved JSONL through the aggregator, the dependency audit and the Docker targets: [docs/development.md](docs/development.md)
+See the [development guide](docs/development.md) for build and test commands, JSONL replay, dependency audits and Docker targets.
 
 ## License
 
