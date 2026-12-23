@@ -64,7 +64,7 @@ brew install owayo/otel-logger/otel-logger
 
 ### Cargo
 
-Requires Rust 1.100.0 or later.
+Requires Rust 1.100.1 or later.
 
 ```bash
 cargo install --git https://github.com/owayo/otel-logger --locked

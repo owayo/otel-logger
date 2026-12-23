@@ -2,7 +2,7 @@
 name = "otel-logger"
 version = "26.10.100"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 description = "OTLP receiver that logs Claude Code / Codex telemetry to stdout and JSONL"
 license = "MIT"
 repository = "https://github.com/owayo/otel-logger"
@@ -55,8 +55,8 @@ axum = { version = "0.8.9", default-features = false, features = [
     "original-uri",
     "query",
 ] }
-bytes = "1.12.1"
-http = "1.5.0"
+bytes = "1.12.2"
+http = "1.6.0"
 # 受信 body の読み取り (axum の `to_bytes` が返す上限超過の判定) と、gRPC の body の期限切れを
 # retryable な Status へ変換するのに使う。
 http-body-util = "0.1.5"
@@ -96,15 +96,15 @@ tokio = { version = "1.54.1", features = [
 tokio-util = "0.7.20"
 
 # CLI
-clap = { version = "4.6.7", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 
 # シリアライズ / 出力
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-toml = "1.2.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
 
 # その他
-anyhow = "1.0.104"
+anyhow = "1.0.105"
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["formatting", "macros"] }
 tracing = "0.1.44"
