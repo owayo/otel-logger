@@ -168,7 +168,9 @@ Docker Compose・GitHub Actions・GitLab CI で受信サーバをサイドカー
 
 ### 累計使用量
 
-`GET /stats` は、Claude/Codex の累計使用量 (token・コスト・所要時間) を provider/model/effort ごとに JSON で常に返します。`--summary` を付けると、batch で累計が変わるたびに同じ値を人が読める出力 (stdout と `--pretty-log` のファイルのうち有効なもの) にも追記します。token/cost は metrics より Claude の API request ログを優先し、対応する metrics は二重に加算しません。
+`GET /stats` は、トークン数・コスト・所要時間の累計を provider/model/effort ごとに JSON で返します。`--summary` を付けると、累計が変わるたびに同じ値を人が読める出力にも追記します。
+
+Claude Code の CLI (`claude-code`) と Desktop (`claude-code-desktop`) は `agents["claude-code"]` に合算します。トークン数とコストは、サービスごとに API リクエストログを優先します。Desktop のログが届いても、CLI のメトリクスで計上した分は残ります。
 
 ```bash
 curl -s http://localhost:4318/stats | jq
@@ -240,7 +242,7 @@ otel-logger \
   --proxy-anthropic-header 'Authorization=env:ANTHROPIC_PROXY_TOKEN'
 ```
 
-振り分け、再送、TOML での書き方、route ごとの送信件数: [docs/proxy.ja.md](docs/proxy.ja.md)
+転送するには、各 resource に文字列の `service.name` がちょうど 1 つ必要です。組み込みの Anthropic ルートは既定で CLI だけを転送します。Desktop も転送する場合は、そのルートに `service-names = ["claude-code", "claude-code-desktop"]` を指定します。再送やルートごとの送信件数は[プロキシの設定](docs/proxy.ja.md)を参照してください。
 
 route ごとに resource 属性の完全一致条件を指定し、転送する metric point の属性だけを置換・削除できます。プロファイルの目印を付けたクライアントだけを転送し、JSONL には元の payload を残せます。[プロファイル別の転送例](docs/proxy.ja.md#プロファイルを指定したクライアントの-metrics-だけを転送する)を参照してください。
 
