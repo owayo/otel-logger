@@ -26,6 +26,10 @@ mise exec -- cargo audit  # mise で固定した cargo-audit で Cargo.lock を�
 
 ## 実装上の注意
 
+- Claude Code の CLI (`claude-code`) と Desktop (`claude-code-desktop`) は `ClaudeState` を分ける。ログとメトリクスの選択、先行分の取り消し、モデル名の補完をサービス内で完結させ、`snapshot` でだけ `claude-code` に合算する。Desktop の転送は `service-names` で明示したときに限る。
+- proxy は `service.name` と追加の resource 条件を同じ規則で照合する。対象キーが 1 つだけあり、値が文字列の場合に限る。同値の重複や値のない重複も転送しない。JSONL は受信したまま保存する。
+- Codex 0.180.0 は `codex.turn.v2.token_usage` と `codex.turn.v2.e2e_duration_ms` を従来版と別のリクエストで併送する。到着順が前後するため、バッチ内に従来版がなくても v2 を重ねて加算しない。2026-12-26 の検証範囲は `docs/development.md` / `docs/development.ja.md` を参照する。
+
 - 2026-12-01 の点検ではローカル 2 日分と CI の計 16,922 batch を全件再生した。decode 失敗は 0 件で、独立集計および全バケットの合計と一致した。対象バージョンと検証範囲は `docs/development.md` / `docs/development.ja.md` に記録する。
 - JSONL を有効にした `Sink` は、追記成功後に writer のロックを保持したまま集計する。追記後に別 task で集計すると、同一モデルの SSE ログと turn metrics を並行受信したときに順序が逆転し、`/stats` と JSONL 再生で異なるソースを採用する。単体ファイルと日次ファイルの両方でロックを保持する (回帰テスト `jsonl_append_keeps_the_writer_locked_until_after_ingestion`)。
 

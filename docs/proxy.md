@@ -10,6 +10,10 @@
 - **Shutdown drain**: interrupted sends and backoffs are carried into the 5-second drain window before queued batches instead of being discarded outright, so a restart does not silently strand everything the upstream had not yet acknowledged.
 - **Auth**: header values may be written as `env:VAR_NAME` to resolve from an environment variable, so secrets never appear in `ps` output or config files. Missing or non-Unicode values fail at startup; diagnostics identify the variable and cause without echoing its value.
 
+Each resource needs exactly one string `service.name` to qualify for forwarding. A missing, non-string or repeated key excludes that resource even if the values agree. The receiver still saves the original JSONL batch and forwards other matching resources in it.
+
+Desktop usage appears in Claude Code totals automatically. To include Desktop traffic in the Anthropic route, set `service-names = ["claude-code", "claude-code-desktop"]` in its `[[proxy.routes]]` table.
+
 ## CLI example
 
 ```bash

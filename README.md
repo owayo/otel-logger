@@ -168,7 +168,9 @@ Running the receiver as a sidecar in Docker Compose, GitHub Actions and GitLab C
 
 ### Usage totals
 
-`GET /stats` always returns the cumulative Claude/Codex usage (tokens, cost, duration) per provider/model/effort as JSON, and `--summary` appends the same totals to the human-readable output (stdout and/or the `--pretty-log` files) whenever a batch changes them. Claude API request logs are preferred over metrics for token/cost usage, and matching metrics are de-duplicated instead of being added twice.
+`GET /stats` returns cumulative tokens, cost and duration by provider, model and effort. With `--summary`, each batch that changes these totals also updates the human-readable output.
+
+Claude Code CLI (`claude-code`) and Desktop (`claude-code-desktop`) share the `agents["claude-code"]` totals. Within each service, API request logs take precedence over matching token and cost metrics. A Desktop log leaves CLI metrics intact.
 
 ```bash
 curl -s http://localhost:4318/stats | jq
@@ -240,7 +242,7 @@ otel-logger \
   --proxy-anthropic-header 'Authorization=env:ANTHROPIC_PROXY_TOKEN'
 ```
 
-Routing, retries, the TOML form and per-route counters: [docs/proxy.md](docs/proxy.md)
+Forwarding requires exactly one string `service.name` per resource. The built-in Anthropic route covers the CLI. To forward Desktop too, set `service-names = ["claude-code", "claude-code-desktop"]` on that route. See [proxy configuration](docs/proxy.md) for retries and per-route counters.
 
 Routes can require exact string resource attributes and rewrite or remove attributes on forwarded metric points. This lets clients opt in with a profile marker while local JSONL keeps the original payload. See the [profile routing example](docs/proxy.md#forward-metrics-from-an-opted-in-profile).
 

@@ -10,6 +10,10 @@
 - **終了時の送り切り**: 送信中・backoff 中に中断した batch を先頭に戻し、queue に残った batch と共に 5 秒間の drain で送り切る。再起動のたびに「上流がまだ受け取っていない分」を無言で失わないため
 - **認証**: header 値に `env:VAR_NAME` を書くと環境変数から解決する。secret をプロセス一覧や config ファイルに平文で残さないためこちらを推奨。未設定や Unicode として読めない値は起動時に拒否し、診断には変数名と原因だけを載せて値を露出させない
 
+転送対象の resource には、文字列の `service.name` がちょうど 1 つ必要です。欠落・非文字列・重複の場合はその resource を転送しません。同じ値が重複した場合も同様です。JSONL には元のバッチ全体を保存し、同じバッチに含まれるほかの正常な resource は条件に従って転送します。
+
+Claude Code の累計には Desktop も自動で含まれます。Anthropic ルートで Desktop も転送するには、該当する `[[proxy.routes]]` に `service-names = ["claude-code", "claude-code-desktop"]` を指定します。
+
 ## CLI での指定例
 
 ```bash

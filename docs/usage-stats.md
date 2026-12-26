@@ -15,9 +15,13 @@ Codex token usage is deduplicated across the two shapes Codex emits: current loc
 
 ## Claude Code
 
+The CLI (`claude-code`) and Desktop (`claude-code-desktop`) each track model names and choose between logs and metrics independently. For example, if CLI metrics report 7 input tokens and Desktop reports 12 in both logs and metrics for the same model and effort, the combined count is 19. Both `GET /stats` and `--summary` report the result under `claude-code`.
+
 Anthropic logs strip variant suffixes from `model` (e.g. `claude-opus-4-7`) while metrics carry the full name (`claude-opus-4-7[1m]`). The aggregator canonicalizes log-side bare names to the full name observed on a metric. If metrics explicitly report a bare model as well, it remains a distinct variant and is not folded into the suffixed model. API request logs take precedence over metrics for token and cost totals; previously counted metric usage is cancelled in each original bucket. Only `aggregationTemporality=DELTA` is honored; cumulative points are dropped with a warning.
 
 ## Codex
+
+Codex 0.180.0 also sends `codex.turn.v2.token_usage` and `codex.turn.v2.e2e_duration_ms` as exponential histograms. They duplicate the original histograms in separate requests that can arrive in either order. The receiver saves both in JSONL and uses only the original histograms for turn metrics. A v2-only stream contributes no turn metrics to the totals.
 
 Supported Codex processes are recognised via `service.name`: TUI (`codex_cli_rs`), Exec (`codex_exec`), Apps Server (`codex-app-server`, Codex 0.140.0+), MCP Server (`codex_mcp_server`), Desktop (`Codex Desktop`), and Exec Server (`codex-exec-server`). Desktop and recent Apps Server builds emit SSE completion logs and turn metrics. Exec Server was observed emitting operational traces without usage, which are forwarded by the proxy but do not change usage totals.
 

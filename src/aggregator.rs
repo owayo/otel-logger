@@ -20,6 +20,7 @@ use time::format_description::well_known::Rfc3339;
 const AGENT_CLAUDE: &str = "claude-code";
 const AGENT_CODEX: &str = "codex";
 const SERVICE_CLAUDE: &str = "claude-code";
+const SERVICE_CLAUDE_DESKTOP: &str = "claude-code-desktop";
 const SERVICE_CODEX_TUI: &str = "codex_cli_rs";
 const SERVICE_CODEX_EXEC: &str = "codex_exec";
 /// Codex 0.140.0 以降の Apps Server (`codex_apps` 経由の `codex_app_server` 実行
@@ -218,11 +219,11 @@ pub struct Aggregator {
     inner: RwLock<AggregatorInner>,
 }
 
-#[derive(Debug)]
-struct AggregatorInner {
-    started_at: OffsetDateTime,
-    last_updated: Option<OffsetDateTime>,
-    agents: BTreeMap<String, AgentStats>,
+/// CLI と Desktop は同じモデルを使っても別々にログとメトリクスを送る。
+/// 片方のログで他方の使用量を取り消したり、モデル名を変更したりしないようにする。
+#[derive(Debug, Default)]
+struct ClaudeState {
+    stats: AgentStats,
 
     /// Claude モデル名の正規化。Anthropic のログでは `model` から
     /// `claude-opus-4-7` のようにバリアント接尾辞が落ちる一方、対応する
@@ -249,6 +250,15 @@ struct AggregatorInner {
     /// bucket 側で 0 にクランプされ、`total` だけ余分に減って
     /// `total == Σbuckets` が壊れるので、記録したバケットごとに保持して同じ場所へ返す。
     claude_metric_usage: HashMap<ClaudeUsageKey, BTreeMap<Bucket, ModelStats>>,
+}
+
+#[derive(Debug)]
+struct AggregatorInner {
+    started_at: OffsetDateTime,
+    last_updated: Option<OffsetDateTime>,
+    claude_cli: ClaudeState,
+    claude_desktop: ClaudeState,
+    codex: AgentStats,
 
     /// `service.name` ごとに最後に観測した Codex セッション情報。
     /// Codex metrics には `conversation.id` / `reasoning_effort` が載らないため、同じ
@@ -275,6 +285,16 @@ struct AggregatorInner {
     /// batch で 1 件ごとに全 pending をなめ、write lock を持ったまま O(n²) になる
     /// (レビューでの実測: 1 request の 32,000 conversation で 7 秒)。
     codex_pending_sse: HashMap<String, BTreeMap<Bucket, ModelStats>>,
+}
+
+impl AggregatorInner {
+    fn claude_mut(&mut self, service: &str) -> Option<&mut ClaudeState> {
+        match service {
+            SERVICE_CLAUDE => Some(&mut self.claude_cli),
+            SERVICE_CLAUDE_DESKTOP => Some(&mut self.claude_desktop),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -314,11 +334,9 @@ impl Aggregator {
             inner: RwLock::new(AggregatorInner {
                 started_at: OffsetDateTime::now_utc(),
                 last_updated: None,
-                agents: BTreeMap::new(),
-                claude_canonical_models: HashMap::new(),
-                claude_metric_models: HashSet::new(),
-                claude_usage_sources: HashMap::new(),
-                claude_metric_usage: HashMap::new(),
+                claude_cli: ClaudeState::default(),
+                claude_desktop: ClaudeState::default(),
+                codex: AgentStats::default(),
                 codex_last_sessions: HashMap::new(),
                 codex_sessions: HashMap::new(),
                 codex_token_sources: HashMap::new(),
@@ -340,12 +358,13 @@ impl Aggregator {
             let service = service_name(resource_logs.resource.as_ref());
             for scope_logs in &resource_logs.scope_logs {
                 for log in &scope_logs.log_records {
-                    if service == SERVICE_CLAUDE
+                    if let Some(claude) = g.claude_mut(service)
                         && let Some((bucket, request_stats, usage_stats)) =
-                            extract_claude_api_request_meta(&mut g, log)
+                            extract_claude_api_request_meta(claude, log)
                     {
-                        record_into(&mut g, AGENT_CLAUDE, &bucket, &request_stats);
-                        record_claude_log_usage(&mut g, &bucket, &usage_stats);
+                        record_into(&mut claude.stats, &bucket, &request_stats);
+                        record_claude_log_usage(claude, &bucket, &usage_stats);
+                        g.last_updated = Some(OffsetDateTime::now_utc());
                         count += 1;
                         continue;
                     }
@@ -369,7 +388,8 @@ impl Aggregator {
                         if g.codex_token_sources.get(&source_key)
                             != Some(&CodexTokenSource::Metrics)
                         {
-                            record_into(&mut g, AGENT_CODEX, &bucket, &stats);
+                            record_into(&mut g.codex, &bucket, &stats);
+                            g.last_updated = Some(OffsetDateTime::now_utc());
                             // session 未着で暫定計上した分は、後で provider / effort が
                             // 確定した時に正しいバケットへ移せるよう pending として控える。
                             if let Some(cid) = pending_conversation_id {
@@ -451,14 +471,13 @@ impl Aggregator {
         let mut count = 0;
         let mut g = self.inner.write().unwrap_or_else(|p| p.into_inner());
         for resource_metrics in &req.resource_metrics {
-            let service = service_name(resource_metrics.resource.as_ref()).to_string();
-            let service_str = service.as_str();
+            let service_str = service_name(resource_metrics.resource.as_ref());
             for scope_metrics in &resource_metrics.scope_metrics {
                 for metric in &scope_metrics.metrics {
-                    if service_str == SERVICE_CLAUDE {
+                    if let Some(claude) = g.claude_mut(service_str) {
                         count += match metric.name.as_str() {
-                            "claude_code.token.usage" => ingest_claude_token(&mut g, metric),
-                            "claude_code.cost.usage" => ingest_claude_cost(&mut g, metric),
+                            "claude_code.token.usage" => ingest_claude_token(claude, metric),
+                            "claude_code.cost.usage" => ingest_claude_cost(claude, metric),
                             _ => 0,
                         };
                     } else if is_codex_service(service_str) {
@@ -478,15 +497,36 @@ impl Aggregator {
                 }
             }
         }
+        if count > 0 {
+            g.last_updated = Some(OffsetDateTime::now_utc());
+        }
         count
     }
 
     pub fn snapshot(&self) -> UsageSnapshot {
         let g = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        // 公開するエージェント名とバケットのキーは従来どおり。集計中の状態は混ぜない。
+        let mut agents = BTreeMap::new();
+        let mut claude = g.claude_cli.stats.clone();
+        let desktop = &g.claude_desktop.stats;
+        claude.total.add(&desktop.total);
+        for (key, bucket) in &desktop.buckets {
+            claude
+                .buckets
+                .entry(key.clone())
+                .and_modify(|entry| entry.stats.add(&bucket.stats))
+                .or_insert_with(|| bucket.clone());
+        }
+        if !claude.buckets.is_empty() {
+            agents.insert(AGENT_CLAUDE.to_string(), claude);
+        }
+        if !g.codex.buckets.is_empty() {
+            agents.insert(AGENT_CODEX.to_string(), g.codex.clone());
+        }
         UsageSnapshot {
             started_at: format_rfc3339(g.started_at),
             last_updated: g.last_updated.map(format_rfc3339),
-            agents: g.agents.clone(),
+            agents,
         }
     }
 }
@@ -497,9 +537,7 @@ impl Default for Aggregator {
     }
 }
 
-fn record_into(g: &mut AggregatorInner, agent: &str, bucket: &Bucket, stats: &ModelStats) {
-    g.last_updated = Some(OffsetDateTime::now_utc());
-    let agent_stats = g.agents.entry(agent.to_string()).or_default();
+fn record_into(agent_stats: &mut AgentStats, bucket: &Bucket, stats: &ModelStats) {
     agent_stats.total.add(stats);
     let entry = agent_stats
         .buckets
@@ -508,10 +546,7 @@ fn record_into(g: &mut AggregatorInner, agent: &str, bucket: &Bucket, stats: &Mo
     entry.stats.add(stats);
 }
 
-fn subtract_from(g: &mut AggregatorInner, agent: &str, bucket: &Bucket, stats: &ModelStats) {
-    let Some(agent_stats) = g.agents.get_mut(agent) else {
-        return;
-    };
+fn subtract_from(agent_stats: &mut AgentStats, bucket: &Bucket, stats: &ModelStats) {
     agent_stats.total.subtract(stats);
     let key = bucket.key();
     if let Some(bucket_stats) = agent_stats.buckets.get_mut(&key) {
@@ -524,7 +559,7 @@ fn subtract_from(g: &mut AggregatorInner, agent: &str, bucket: &Bucket, stats: &
     }
 }
 
-fn record_claude_log_usage(g: &mut AggregatorInner, bucket: &Bucket, stats: &ModelStats) {
+fn record_claude_log_usage(g: &mut ClaudeState, bucket: &Bucket, stats: &ModelStats) {
     if !stats.has_usage() {
         return;
     }
@@ -535,19 +570,15 @@ fn record_claude_log_usage(g: &mut AggregatorInner, bucket: &Bucket, stats: &Mod
         // 計上した先のバケットへそのまま返す。ログ側の 1 バケットに合計を押し付けると、
         // 引ききれない分が bucket 側でクランプされて `total` だけ余分に減る。
         for (metric_bucket, metric_stats) in per_bucket {
-            subtract_from(g, AGENT_CLAUDE, &metric_bucket, &metric_stats);
+            subtract_from(&mut g.stats, &metric_bucket, &metric_stats);
         }
     }
-    record_into(g, AGENT_CLAUDE, bucket, stats);
+    record_into(&mut g.stats, bucket, stats);
     g.claude_usage_sources
         .insert(source_key, ClaudeUsageSource::Logs);
 }
 
-fn record_claude_metric_usage(
-    g: &mut AggregatorInner,
-    bucket: &Bucket,
-    stats: &ModelStats,
-) -> bool {
+fn record_claude_metric_usage(g: &mut ClaudeState, bucket: &Bucket, stats: &ModelStats) -> bool {
     if !stats.has_usage() {
         return false;
     }
@@ -555,7 +586,7 @@ fn record_claude_metric_usage(
     if g.claude_usage_sources.get(&source_key) == Some(&ClaudeUsageSource::Logs) {
         return false;
     }
-    record_into(g, AGENT_CLAUDE, bucket, stats);
+    record_into(&mut g.stats, bucket, stats);
     g.claude_usage_sources
         .insert(source_key.clone(), ClaudeUsageSource::Metrics);
     g.claude_metric_usage
@@ -571,7 +602,7 @@ fn record_claude_metric_usage(
 /// `model` 属性から `[1m]` のようなバリアント接尾辞が落ちる。過去に観測した完全名へ
 /// 戻して、metrics と同じバケットに入るようにする。
 fn extract_claude_api_request_meta(
-    g: &mut AggregatorInner,
+    g: &ClaudeState,
     log: &LogRecord,
 ) -> Option<(Bucket, ModelStats, ModelStats)> {
     let body = log.body.as_ref()?.value.as_ref()?;
@@ -763,7 +794,7 @@ fn extract_codex_sse_response_completed(
 /// `unknown` バケットを畳み込む一方、取り消し用の記録は `unknown` のまま残る。その後ログで
 /// token source が切り替わると、中身の無いバケットから引いて `total` だけが減り、
 /// `total == Σbuckets` が崩れる。
-fn claude_metric_model(g: &mut AggregatorInner, point: &NumberDataPoint) -> Option<String> {
+fn claude_metric_model(g: &mut ClaudeState, point: &NumberDataPoint) -> Option<String> {
     // 欠測点では値だけでなく、既存バケットを移すモデル名の登録も行わない。
     if has_no_recorded_value(point.flags) {
         return None;
@@ -777,7 +808,7 @@ fn claude_metric_model(g: &mut AggregatorInner, point: &NumberDataPoint) -> Opti
     Some(model)
 }
 
-fn ingest_claude_token(g: &mut AggregatorInner, metric: &Metric) -> usize {
+fn ingest_claude_token(g: &mut ClaudeState, metric: &Metric) -> usize {
     let Some(MetricData::Sum(sum)) = metric.data.as_ref() else {
         return 0;
     };
@@ -810,7 +841,7 @@ fn ingest_claude_token(g: &mut AggregatorInner, metric: &Metric) -> usize {
     hits
 }
 
-fn ingest_claude_cost(g: &mut AggregatorInner, metric: &Metric) -> usize {
+fn ingest_claude_cost(g: &mut ClaudeState, metric: &Metric) -> usize {
     let Some(MetricData::Sum(sum)) = metric.data.as_ref() else {
         return 0;
     };
@@ -875,7 +906,7 @@ fn ingest_codex_token(g: &mut AggregatorInner, service: &str, metric: &Metric) -
             continue;
         }
         let bucket = Bucket::from_parts(provider, model, effort);
-        record_into(g, AGENT_CODEX, &bucket, &stats);
+        record_into(&mut g.codex, &bucket, &stats);
         g.codex_token_sources
             .insert(source_key, CodexTokenSource::Metrics);
         hits += 1;
@@ -908,7 +939,7 @@ fn ingest_codex_turn_count(g: &mut AggregatorInner, service: &str, metric: &Metr
             ..Default::default()
         };
         let bucket = Bucket::from_parts(provider, model, effort);
-        record_into(g, AGENT_CODEX, &bucket, &stats);
+        record_into(&mut g.codex, &bucket, &stats);
         hits += 1;
     }
     hits
@@ -938,7 +969,7 @@ fn ingest_codex_duration(g: &mut AggregatorInner, service: &str, metric: &Metric
             ..Default::default()
         };
         let bucket = Bucket::from_parts(provider, model, effort);
-        record_into(g, AGENT_CODEX, &bucket, &stats);
+        record_into(&mut g.codex, &bucket, &stats);
         hits += 1;
     }
     hits
@@ -1137,10 +1168,7 @@ fn merge_codex_pending_sse(
     // ただし他 conversation の pending と取り違えないよう、pending として保留されている分は
     // 残しておく (該当 conversation の session 到達時に正しく動かすため)。
     // 移動元のバケットが無ければ pending を数える必要もない (全 conversation をなめない)。
-    let Some(agent_stats) = g.agents.get(AGENT_CODEX) else {
-        return false;
-    };
-    let Some(from_stats) = agent_stats.buckets.get(&from.key()).cloned() else {
+    let Some(from_stats) = g.codex.buckets.get(&from.key()) else {
         return false;
     };
     let pending_total = sum_pending_for_bucket(g, &from);
@@ -1158,9 +1186,7 @@ fn move_codex_bucket_stats(
     to: &Bucket,
     stats: &ModelStats,
 ) {
-    let Some(agent_stats) = g.agents.get_mut(AGENT_CODEX) else {
-        return;
-    };
+    let agent_stats = &mut g.codex;
     if let Some(from_entry) = agent_stats.buckets.get_mut(&from.key()) {
         from_entry.stats.subtract(stats);
         if !from_entry.stats.has_any_value() {
@@ -1287,7 +1313,7 @@ fn update_codex_last_effort(g: &mut AggregatorInner, service: &str, effort: &str
 /// Anthropic logs では `claude-opus-4-7`、metrics/spans では
 /// `claude-opus-4-7[1m]` のように報告される。`[` より前を bare name として扱い、
 /// 完全名を覚えて後続ログを metrics と同じバケットへ寄せる。
-fn register_canonical_claude_model(g: &mut AggregatorInner, full: &str) {
+fn register_canonical_claude_model(g: &mut ClaudeState, full: &str) {
     if !full.is_empty() {
         // この関数は metrics 経路からしか呼ばれない。metrics が送ってきた名前を
         // 覚えておき、同名がログにも出たときに別バリアントへ昇格させないようにする。
@@ -1320,9 +1346,7 @@ fn register_canonical_claude_model(g: &mut AggregatorInner, full: &str) {
         .insert(bare.clone(), full.to_string());
     // bare name のバケットが先に作られていた場合は、snapshot に重複表示されないよう
     // 完全名のバケットへ統合する。
-    if let Some(agent_stats) = g.agents.get_mut(AGENT_CLAUDE) {
-        merge_bare_into_full(agent_stats, &bare, full);
-    }
+    merge_bare_into_full(&mut g.stats, &bare, full);
 }
 
 fn merge_bare_into_full(agent_stats: &mut AgentStats, bare: &str, full: &str) {
@@ -1360,7 +1384,7 @@ fn merge_bare_into_full(agent_stats: &mut AgentStats, bare: &str, full: &str) {
     }
 }
 
-fn canonical_claude_model(g: &AggregatorInner, raw: &str) -> String {
+fn canonical_claude_model(g: &ClaudeState, raw: &str) -> String {
     if g.claude_metric_models.contains(raw) {
         // metrics が同じ名前を直接送っているなら、接尾辞が落ちた表記ではなく
         // 実在する別バリアント。昇格させると単価の違う usage が混ざる。
@@ -1883,6 +1907,84 @@ mod tests {
                 }],
                 schema_url: String::new(),
             }],
+        }
+    }
+
+    #[test]
+    fn claude_desktop_usage_is_independent_from_cli_metrics() {
+        let desktop = "claude-code-desktop";
+        let model = "claude-opus-5-6";
+        let log = make_log_req(
+            desktop,
+            "claude_code.api_request",
+            vec![
+                kv_str("model", model),
+                kv_str("effort", "xhigh"),
+                kv_str("input_tokens", "12"),
+                kv_str("duration_ms", "300"),
+                kv_double("cost_usd", 0.25),
+            ],
+        );
+        let metrics = |service, tokens| {
+            make_metric_req(
+                service,
+                vec![
+                    claude_token_metric(model, "xhigh", "input", tokens),
+                    claude_cost_metric(model, "xhigh", 0.5),
+                ],
+            )
+        };
+        for log_first in [false, true] {
+            let agg = Aggregator::new();
+            if log_first {
+                assert_eq!(agg.ingest_logs(&log), 1);
+            }
+            assert_eq!(agg.ingest_metrics(&metrics(SERVICE_CLAUDE, 7)), 2);
+            let hits = agg.ingest_metrics(&metrics(desktop, 10));
+            assert_eq!(hits, if log_first { 0 } else { 2 });
+            if !log_first {
+                assert_eq!(agg.ingest_logs(&log), 1);
+            }
+            // Desktop のメトリクスだけをログで置き換え、CLI の 7 トークンは残す。
+            let snap = agg.snapshot();
+            assert_eq!(snap.agents.len(), 1);
+            let agent = &snap.agents[AGENT_CLAUDE];
+            assert_eq!(agent.total.input_tokens, 19);
+            assert_eq!(agent.total.cost_usd, 0.75);
+            assert_eq!(agent.total.request_count, 1);
+            assert_eq!(agent.total.duration_ms, 300);
+            assert_eq!(agent.buckets.len(), 1);
+            let bucket = &agent.buckets["anthropic/claude-opus-5-6/xhigh"];
+            assert_eq!(bucket.stats.input_tokens, 19);
+            assert_eq!(bucket.stats.cost_usd, 0.75);
+        }
+    }
+
+    #[test]
+    fn claude_desktop_model_suffix_does_not_rename_cli_usage() {
+        let agg = Aggregator::new();
+        for service in [SERVICE_CLAUDE, "claude-code-desktop"] {
+            assert_eq!(
+                agg.ingest_logs(&make_log_req(
+                    service,
+                    "claude_code.api_request",
+                    vec![kv_str("model", "model"), kv_str("output_tokens", "3")],
+                )),
+                1
+            );
+        }
+        agg.ingest_metrics(&make_metric_req(
+            "claude-code-desktop",
+            vec![claude_token_metric("model[1m]", "", "output", 3)],
+        ));
+        let snap = agg.snapshot();
+        let agent = &snap.agents[AGENT_CLAUDE];
+        assert_eq!(agent.total.output_tokens, 6);
+        assert_eq!(agent.total.request_count, 2);
+        for name in ["model", "model[1m]"] {
+            let bucket = &agent.buckets[&format!("anthropic/{name}/unknown")];
+            assert_eq!(bucket.stats.output_tokens, 3);
+            assert_eq!(bucket.stats.request_count, 1);
         }
     }
 
@@ -3015,6 +3117,61 @@ mod tests {
         assert_eq!(agg.ingest_logs(&logs(SERVICE_CODEX_APP_SERVER, "40")), 0);
         assert_eq!(agg.ingest_metrics(&metrics(SERVICE_CODEX_TUI, 100.0)), 0);
         assert_eq!(agg.snapshot().agents[AGENT_CODEX].total.input_tokens, 140);
+    }
+
+    /// Codex 0.180.0 は同じ使用量を別のリクエストで二度送る。どちらが先でも
+    /// 従来のヒストグラムだけを数え、v2 でトークンの集計元を確定しない。
+    #[test]
+    fn codex_v2_histograms_do_not_duplicate_turn_metrics_in_either_order() {
+        use opentelemetry_proto::tonic::metrics::v1::{
+            ExponentialHistogram, ExponentialHistogramDataPoint,
+        };
+        let model = "test-model";
+        let v2 = |name: &str, attributes, sum| Metric {
+            name: name.into(),
+            data: Some(MetricData::ExponentialHistogram(ExponentialHistogram {
+                data_points: vec![ExponentialHistogramDataPoint {
+                    attributes,
+                    count: 1,
+                    sum: Some(sum),
+                    ..Default::default()
+                }],
+                aggregation_temporality: AggregationTemporality::Delta as i32,
+            })),
+            ..Default::default()
+        };
+        let duplicate = make_metric_req(
+            SERVICE_CODEX_EXEC,
+            vec![
+                v2(
+                    "codex.turn.v2.token_usage",
+                    vec![kv_str("model", model), kv_str("token_type", "input")],
+                    42.0,
+                ),
+                v2(
+                    "codex.turn.v2.e2e_duration_ms",
+                    vec![kv_str("model", model)],
+                    500.0,
+                ),
+            ],
+        );
+        let original = make_metric_req(
+            SERVICE_CODEX_EXEC,
+            vec![
+                codex_token_metric(model, "input", 42.0),
+                codex_duration_metric(model, 500.0),
+            ],
+        );
+        for batches in [[&original, &duplicate], [&duplicate, &original]] {
+            let agg = Aggregator::new();
+            for batch in batches {
+                agg.ingest_metrics(batch);
+            }
+            let snap = agg.snapshot();
+            let total = &snap.agents[AGENT_CODEX].total;
+            assert_eq!(total.input_tokens, 42);
+            assert_eq!(total.duration_ms, 500);
+        }
     }
 
     #[test]

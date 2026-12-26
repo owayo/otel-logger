@@ -30,7 +30,7 @@ opentelemetry-proto = { version = "0.33.1", default-features = false, features =
 
 # gRPC 関連。`channel` を明示的に含めて OTLP proxy 転送 (client 側) にも使う。
 # TLS は webpki-roots を採用し、追加のシステム依存を抱えないビルドにする。
-tonic = { version = "0.14.9", default-features = false, features = [
+tonic = { version = "0.14.10", default-features = false, features = [
     "server",
     "router",
     "transport",
@@ -42,7 +42,7 @@ tonic = { version = "0.14.9", default-features = false, features = [
     "tls-ring",
     "tls-webpki-roots",
 ] }
-tonic-prost = "0.14.9"
+tonic-prost = "0.14.10"
 prost = "0.14.6"
 
 # HTTP 関連
@@ -80,7 +80,7 @@ reqwest = { version = "0.13.5", default-features = false, features = [
 ] }
 
 # 非同期 runtime
-tokio = { version = "1.54.1", features = [
+tokio = { version = "1.54.2", features = [
     "rt-multi-thread",
     "macros",
     "signal",
@@ -112,7 +112,7 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 is-terminal = "0.4.17"
 
 # 日次ファイルは書き込み時のローカル暦日で切り替える。
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
@@ -121,7 +121,7 @@ flate2 = "1.1.11"
 # HTTP router の body size 制限テストで `ServiceExt::oneshot` を使う。
 tower = { version = "0.5.3", features = ["util"] }
 # 受信の期限のテストで tokio の時計を止めて進める (`start_paused`)。
-tokio = { version = "1.54.1", features = ["test-util"] }
+tokio = { version = "1.54.2", features = ["test-util"] }
 
 [profile.release]
 lto = true

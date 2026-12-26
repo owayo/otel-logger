@@ -15,9 +15,13 @@ Codex の token usage は Codex が出す 2 つの形を重複排除して集計
 
 ## Claude Code
 
+CLI (`claude-code`) と Desktop (`claude-code-desktop`) は、モデル名の補完とログ・メトリクスの選択を別々に行います。たとえば同じモデル・effort に対し、CLI のメトリクスに入力 7 トークン、Desktop のログとメトリクスにそれぞれ入力 12 トークンが届いた場合、合計は 19 トークンです。`GET /stats` と `--summary` はどちらも `claude-code` に合算して表示します。
+
 Anthropic のログは `model` のサフィックス (`[1m]` 等) を落とすため、メトリクス側で観測したフル名 (`claude-opus-4-7[1m]`) を canonical 表として保持し、後続のログ側 bare 名を同じ bucket にマージします。ただし metrics が bare 名も直接送った場合は、実在する別バリアントとして保持し、接尾辞付きの model へ畳み込みません。token・cost は API request ログを優先し、先に計上した metrics 分は元の bucket ごとに取り消します。`aggregationTemporality=DELTA` のみ受け入れ、Cumulative は警告ログ付きで破棄します。
 
 ## Codex
+
+Codex 0.180.0 は、従来のヒストグラムと同じ使用量を指数ヒストグラムの `codex.turn.v2.token_usage` と `codex.turn.v2.e2e_duration_ms` でも送ります。両者は別のリクエストで届き、順序は一定しません。JSONL には両方を保存し、ターンのメトリクスは従来版だけを集計します。v2 だけが届いた場合、そのメトリクスは累計に入りません。
 
 `service.name` で TUI (`codex_cli_rs`) / Exec (`codex_exec`) / Apps Server (`codex-app-server`、Codex 0.140.0+) / MCP Server (`codex_mcp_server`) / Desktop (`Codex Desktop`) / Exec Server (`codex-exec-server`) を Codex として認識します。Desktop と最近の Apps Server は SSE 完了ログと turn metrics を送ります。実ログで確認した Exec Server の運用トレースは proxy 転送の対象です。
 
