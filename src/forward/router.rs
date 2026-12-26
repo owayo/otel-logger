@@ -211,48 +211,40 @@ fn filter_metrics(
     )))
 }
 
-/// resource の service.name を見て、この lane にマッチするか判定する。
-/// - service.name が matcher に載っていて、それが自分の route index なら OK
-/// - unknown service.name (どこにもマッチしない) は default route に載せない (settings で決めた
-///   route だけに配る。将来的に fallback route の設定を足す余地は残す)
+/// 転送先が一意に決まり、その転送先の追加条件をすべて満たす resource だけを通す。
 fn service_name_matches_lane(
     resource: Option<&Resource>,
     matcher: &HashMap<String, usize>,
-    _first_target_idx: usize,
+    target_idx: usize,
     lane: &RouteLane,
 ) -> bool {
-    if !resource_attributes_match(resource, &lane.route.resource_attributes) {
+    let Some(service) = unique_string_attribute(resource, "service.name") else {
         return false;
-    }
-    let service = extract_service_name(resource);
-    match matcher.get(service) {
-        Some(idx) => {
-            // route index の照合は「route 名」で行うほうが安全 (別 route と service.name を共有しない前提)。
-            // ここでは matcher は unique index なので、name で照合する。
-            let lane_idx = lane_index(matcher, &lane.route);
-            *idx == lane_idx
-        }
-        None => false,
-    }
+    };
+    matcher.get(service) == Some(&target_idx)
+        && resource_attributes_match(resource, &lane.route.resource_attributes)
 }
 
-// 完全一致によって、共有 receiver 上の対象外プロファイルを転送しない。
 fn resource_attributes_match(
     resource: Option<&Resource>,
     required: &BTreeMap<String, String>,
 ) -> bool {
-    required.iter().all(|(key, expected)| {
-        let mut values = resource
-            .into_iter()
-            .flat_map(|r| &r.attributes)
-            .filter(|kv| &kv.key == key);
-        let first = values.next();
-        values.next().is_none()
-            && matches!(
-                first.and_then(|kv| kv.value.as_ref()).and_then(|v| v.value.as_ref()),
-                Some(OtlpValue::StringValue(value)) if value == expected
-            )
-    })
+    required
+        .iter()
+        .all(|(key, expected)| unique_string_attribute(resource, key) == Some(expected.as_str()))
+}
+
+/// 同じキーが複数あると上流と解釈が分かれるため、値の型を調べる前に重複を除外する。
+fn unique_string_attribute<'a>(resource: Option<&'a Resource>, key: &str) -> Option<&'a str> {
+    let mut matches = resource?.attributes.iter().filter(|kv| kv.key == key);
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    match first.value.as_ref()?.value.as_ref()? {
+        OtlpValue::StringValue(value) => Some(value),
+        _ => None,
+    }
 }
 
 fn upsert_attributes(
@@ -310,31 +302,6 @@ fn override_metric_attributes(
             }
         }
     }
-}
-
-fn lane_index(matcher: &HashMap<String, usize>, route: &ProxyRoute) -> usize {
-    // 自分の route.service_names のうち matcher にある最初の 1 個を取り、その index を返す。
-    // 呼び出し側が既に service_names を持っているので O(1)。
-    route
-        .service_names
-        .iter()
-        .filter_map(|s| matcher.get(s).copied())
-        .next()
-        .unwrap_or(usize::MAX)
-}
-
-fn extract_service_name(resource: Option<&Resource>) -> &str {
-    let Some(r) = resource else { return "" };
-    r.attributes
-        .iter()
-        .find(|kv| kv.key == "service.name")
-        .and_then(|kv| kv.value.as_ref())
-        .and_then(|v| v.value.as_ref())
-        .and_then(|v| match v {
-            OtlpValue::StringValue(s) => Some(s.as_str()),
-            _ => None,
-        })
-        .unwrap_or("")
 }
 
 #[cfg(test)]
@@ -705,8 +672,8 @@ mod tests {
             ExportRequest::Traces(request) => {
                 assert_eq!(request.resource_spans.len(), 1);
                 assert_eq!(
-                    extract_service_name(request.resource_spans[0].resource.as_ref()),
-                    "codex_cli_rs"
+                    request.resource_spans[0].resource,
+                    Some(resource_for("codex_cli_rs"))
                 );
             }
             _ => panic!("trace 以外の signal が配送された"),
@@ -730,8 +697,8 @@ mod tests {
             ExportRequest::Metrics(request) => {
                 assert_eq!(request.resource_metrics.len(), 1);
                 assert_eq!(
-                    extract_service_name(request.resource_metrics[0].resource.as_ref()),
-                    "codex_cli_rs"
+                    request.resource_metrics[0].resource,
+                    Some(resource_for("codex_cli_rs"))
                 );
             }
             _ => panic!("metrics 以外の signal が配送された"),
@@ -890,6 +857,38 @@ mod tests {
             "一致しない resource だけなら送らない"
         );
         assert_eq!(anthropic.metrics.dropped_total.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn duplicate_service_names_are_not_forwarded_to_either_route() {
+        let (anthropic, mut claude_rx) = make_lane("anthropic", vec!["claude-code"]);
+        let (openai, mut codex_rx) = make_lane("openai", vec!["codex_exec"]);
+        let router = ProxyRouter::new(vec![anthropic, openai]);
+        let mut logs = vec![marked_resource_logs("claude-code", "valid")];
+        for (first, second) in [
+            ("claude-code", kv_str("service.name", "codex_exec")),
+            ("codex_exec", kv_str("service.name", "claude-code")),
+            ("claude-code", kv_str("service.name", "claude-code")),
+            (
+                "codex_exec",
+                KeyValue {
+                    key: "service.name".into(),
+                    value: None,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut item = marked_resource_logs(first, "duplicate");
+            item.resource.as_mut().unwrap().attributes.push(second);
+            logs.push(item);
+        }
+        router.notify(&TelemetryRecord::Logs(Box::new(ExportLogsServiceRequest {
+            resource_logs: logs,
+        })));
+
+        // 同じバッチに混在する正常な resource だけを転送する。
+        assert_eq!(markers(claude_rx.try_recv().unwrap()), ["valid"]);
+        assert!(codex_rx.try_recv().is_err());
     }
 
     /// resource を 1 つも持たない batch と、route が受け付けない signal は、channel に
