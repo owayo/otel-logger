@@ -33,7 +33,9 @@ Codex の同じ使用量は、SSE 完了ログと turn token metrics の両方�
 
 `session_task.turn` / `session_task.review` span の `codex.turn.token_usage.*` も同じ usage の別表現なので、trace span から token は計上しません。
 
-tracing exporter によっては span event の name が source location になり、論理名 `codex.conversation_starts` は `event.name` 属性へ格納されます。provider/effort の補完では、この現行形式と論理名を直接持つ旧形式の両方を受け付けます。log record では論理名が body、`event.name` 属性、top-level の `LogRecord.event_name` のいずれに入る形式も受け付けます。
+スパンイベントの `codex.conversation_starts` はイベント名と `event.name` 属性の両方で判定します。エクスポーターによってはイベント名にソースコードの位置が入ります。
+
+ログでは、セッション開始と SSE 完了に同じ優先順位を使います。`event.name` 属性が空でない文字列なら、その値を採用します。なければ、トップレベルの `LogRecord.event_name` が `codex.` で始まるときはその値を、それ以外は文字列の本文を使います。1 件のログで採用する名前は 1 つです。たとえば属性が `codex.websocket_event` なら、本文が `codex.sse_event` でも SSE を集計元に選びません。SSE 完了の集計には `event.kind=response.completed` と使用量も必要です。
 
 Codex 0.144.1+ の SSE completion に含まれる `model_reasoning_effort` を直接採用し、session 到着前でも実測した `gpt-5.6-terra` の high/xhigh を保持します。Codex token log が `conversation_starts` より先に届いた場合は、一時的な `effort=unknown` bucket を、後から届いた provider/model/effort bucket へ統合します。pending usage は provider/model/effort/conversation 単位で保留し、遅れて `codex.conversation_starts` が届いた時は、当該 conversation だけを確定 provider (Azure や OpenAI-compatible endpoint) へ移します。既知の SSE effort は保持し、SSE に effort が無い場合だけ session の値で補完します。
 
@@ -48,7 +50,7 @@ provider と effort は独立して補完します。provider が先に判明し
 - `NoRecordedValue` フラグ付きの metric point は欠測を表す。累計、token source の選択、Claude のモデル名の補完は欠測点を除いて行う。ほかのフラグだけが立った点は通常どおり集計する。受信した payload は JSONL にそのまま保存する
 - provider/model/effort を固定 allowlist で制限せず動的に保持するため、`gpt-5.6-terra` や Fable のような新しい識別子も lossless に記録する。component 内に `/` や `%` が含まれても別バケットと衝突しない
 - token / duration / cost の属性値や metric 値に NaN / Infinity / 範囲外の巨大な double が混入しても、parse 時点で弾いて累計を破壊しない (信頼できない telemetry source からの `i64::MAX` / `u64::MAX` 飽和値や `cost_usd=inf` の混入を防ぐ)
-- 累計 counter は saturating arithmetic で加算し、極端な batch が繰り返されても token 合計の wrap や `cost_usd=inf` を起こさない
+- 累計は表示するバケットをスナップショットごとに飽和加算して求める。合計が上限に達した後で Claude の先行メトリクスを API リクエストログで置き換えても、ほかのバケットの値は合計に残る
 - JSONL が有効な場合、追記に成功したバッチを累計に加える。保存済みバッチの ACK が失われて再送されると、使用量が二重に計上されることがある
 
 ## `GET /stats` (常時有効)

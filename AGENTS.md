@@ -26,6 +26,8 @@ mise exec -- cargo audit  # mise で固定した cargo-audit で Cargo.lock を�
 
 ## 実装上の注意
 
+- Codex のセッション開始と SSE 完了は、ログ 1 件につき `codex_log_event_name` で決めた 1 つの論理名だけを使う。空でない文字列の `event.name` 属性、`codex.` で始まるトップレベルの `event_name`、文字列本文の順に選ぶ。トップレベルにソース位置が入る場合もある。実ログの検証と格納場所だけを変えた互換性試験を区別する。
+- 使用量はバケットだけに記録し、`snapshot` が読み取りロックを解放した後に `AgentStats::from_buckets` で合計を求める。飽和した合計や丸めが起きたコストから先行メトリクスを引くと別モデルの値まで失う (回帰テスト `claude_log_replacement_preserves_other_buckets_after_saturation`)。
 - Claude Code の CLI (`claude-code`) と Desktop (`claude-code-desktop`) は `ClaudeState` を分ける。ログとメトリクスの選択、先行分の取り消し、モデル名の補完をサービス内で完結させ、`snapshot` でだけ `claude-code` に合算する。Desktop の転送は `service-names` で明示したときに限る。
 - proxy は `service.name` と追加の resource 条件を同じ規則で照合する。対象キーが 1 つだけあり、値が文字列の場合に限る。同値の重複や値のない重複も転送しない。JSONL は受信したまま保存する。
 - Codex 0.180.0 は `codex.turn.v2.token_usage` と `codex.turn.v2.e2e_duration_ms` を従来版と別のリクエストで併送する。到着順が前後するため、バッチ内に従来版がなくても v2 を重ねて加算しない。2026-12-26 の検証範囲は `docs/development.md` / `docs/development.ja.md` を参照する。
