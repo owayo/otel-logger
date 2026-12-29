@@ -172,6 +172,8 @@ Running the receiver as a sidecar in Docker Compose, GitHub Actions and GitLab C
 
 Claude Code CLI (`claude-code`) and Desktop (`claude-code-desktop`) share the `agents["claude-code"]` totals. Within each service, API request logs take precedence over matching token and cost metrics. A Desktop log leaves CLI metrics intact.
 
+For each Codex service and model, the first source to report token usage wins. An SSE completion can identify itself as `codex.sse_event` in the `event.name` attribute, the top-level event name or the log body. If it arrives first, matching turn metrics add no extra tokens.
+
 ```bash
 curl -s http://localhost:4318/stats | jq
 ```

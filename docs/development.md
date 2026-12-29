@@ -37,6 +37,14 @@ mise exec -- cargo run --release --locked --example replay_check -- otel-logger.
 
 Decode failures are reported on stderr and produce a nonzero exit status. Totals from valid batches are still printed for diagnosis; a successful verification requires zero failures. Read errors also return a nonzero status.
 
+## Real-log verification (2026-12-30)
+
+We replayed 660 local batches captured up to a complete newline and 265 batches from a successful CI job in separate runs. All 925 batches decoded successfully. Each agent's eight totals matched both an independent calculation and the sum of its buckets. The local capture contained 83 Codex SSE completions. The corresponding turn metrics fell outside the capture.
+
+In CI, token counts and cost for 20 Claude Code 2.1.358 API requests matched the metrics. For both Codex 0.180.0 models, all five token counts from 64 SSE completions matched the turn metrics. All 64 records carried the logical name in the `event.name` attribute and a source location in the top-level event name.
+
+For a separate compatibility test, we copied only the 112 CI log batches and moved the SSE event name alternately to the top-level field and the body. With turn metrics excluded, the old receiver reported no Codex usage. After the fix, all five token counts matched the original results in every bucket.
+
 ## Real-log verification (2026-12-26)
 
 The December 24–26 local captures contained 16,711, 12,806 and 16,339 complete batches. The December 26 file was still growing, so the capture ended at a fixed newline. A successful CI job contributed another 754 batches, for 46,610 in total. To repeat the check, replay each capture separately, compare all eight totals per agent with an independent calculation, and sum the buckets. Compare costs with a floating-point tolerance.

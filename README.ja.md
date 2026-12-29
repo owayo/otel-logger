@@ -172,6 +172,8 @@ Docker Compose・GitHub Actions・GitLab CI で受信サーバをサイドカー
 
 Claude Code の CLI (`claude-code`) と Desktop (`claude-code-desktop`) は `agents["claude-code"]` に合算します。トークン数とコストは、サービスごとに API リクエストログを優先します。Desktop のログが届いても、CLI のメトリクスで計上した分は残ります。
 
+Codex のトークン数は、サービスとモデルの組ごとに先に届いた集計元を採用します。SSE 完了ログの `codex.sse_event` は、`event.name` 属性、トップレベルのイベント名、本文のどこにあっても認識します。使用量のあるログが先に届けば、後続のターンのメトリクスでトークンを二重に加算しません。
+
 ```bash
 curl -s http://localhost:4318/stats | jq
 ```
