@@ -284,8 +284,8 @@ pub enum ColorMode {
 }
 
 impl ColorMode {
-    /// 現在の stdout に ANSI color を出すか判定する。
-    /// `Auto` mode では `NO_COLOR` (https://no-color.org/) を尊重する。
+    /// 標準出力に ANSI カラーを使うか判定する。
+    /// `Auto` では [`NO_COLOR`](https://no-color.org/) の指定に従う。
     pub fn enabled_for_stdout(self) -> bool {
         match self {
             ColorMode::Always => true,
@@ -307,9 +307,9 @@ pub fn color_enabled_for_stderr() -> bool {
     !no_color_requested() && is_terminal::IsTerminal::is_terminal(&std::io::stderr())
 }
 
-/// `NO_COLOR` (https://no-color.org/) で色を止めるよう求められているか。
+/// [`NO_COLOR`](https://no-color.org/) で色の無効化が指定されているか判定する。
 ///
-/// 仕様は "when present and not an empty string"。空文字を無視するのは
+/// 仕様では値が空でない場合だけ有効になる。空文字を無視するのは
 /// `XDG_CONFIG_HOME` / `HOME` の扱い (config.rs / path.rs) とも揃う。
 fn no_color_requested() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
