@@ -117,13 +117,6 @@ impl ModelStats {
     fn has_any_value(&self) -> bool {
         self.has_usage() || self.request_count != 0 || self.duration_ms != 0
     }
-
-    /// `self - other` を saturating で返す (`self` は変更しない)。
-    fn saturating_sub_stats(&self, other: &ModelStats) -> ModelStats {
-        let mut out = self.clone();
-        out.subtract(other);
-        out
-    }
 }
 
 /// 内部集計で `BTreeMap` のキーに使う provider × model × effort の組。
@@ -271,7 +264,10 @@ struct AggregatorInner {
     last_updated: Option<OffsetDateTime>,
     claude_cli: ClaudeState,
     claude_desktop: ClaudeState,
+    /// 確定分だけを保持し、未確定分は snapshot で合算する。
     codex: UsageBuckets,
+    /// 会話 ID がなく effort も不明な分。別サービスの同一モデルと混ぜない。
+    codex_legacy: BTreeMap<(String, Bucket), ModelStats>,
 
     /// `service.name` ごとに最後に観測した Codex セッション情報。
     /// Codex metrics には `conversation.id` / `reasoning_effort` が載らないため、同じ
@@ -288,16 +284,95 @@ struct AggregatorInner {
     /// 最初に観測したソースを採用する。同じモデルを使う別サービスの集計には影響させない。
     codex_token_sources: HashMap<(String, String), CodexTokenSource>,
 
-    /// `conversation.id` 付きの SSE 完了ログを受信したが、対応する `conversation_starts`
-    /// session 未受信のまま暫定 provider / effort バケットに入った usage の内訳。
-    /// conversation.id → (計上したバケット → usage)。後から session が届いた conversation の
-    /// 分だけを確定バケットへ移すために使う。並行する別 conversation の usage を巻き込まない
-    /// ことが目的。
-    ///
-    /// conversation.id で直接引く。全件を走査すると、session の届かない conversation が多い
-    /// batch で 1 件ごとに全 pending をなめ、write lock を持ったまま O(n²) になる
-    /// (レビューでの実測: 1 request の 32,000 conversation で 7 秒)。
-    codex_pending_sse: HashMap<String, BTreeMap<Bucket, ModelStats>>,
+    /// 会話 ID のある SSE で provider または effort が未確定の分。
+    codex_pending_sse: PendingSse,
+}
+
+/// セッションの補完は会話単位、スナップショットの取得はバケット単位で引く。
+/// どちらの操作でも未確定の会話を全件走査しない。
+#[derive(Debug, Default)]
+struct PendingSse {
+    by_conversation: HashMap<String, BTreeMap<Bucket, ModelStats>>,
+    totals: BTreeMap<Bucket, PendingTokens>,
+}
+
+impl PendingSse {
+    fn record(&mut self, id: String, bucket: Bucket, stats: &ModelStats) {
+        let entry = self
+            .by_conversation
+            .entry(id)
+            .or_default()
+            .entry(bucket.clone())
+            .or_default();
+        // 会話内で既に飽和している分を小計に重ねて足さない。
+        let before = entry.clone();
+        entry.add(stats);
+        self.totals
+            .entry(bucket)
+            .or_default()
+            .replace(&before, entry);
+    }
+
+    fn take(&mut self, id: &str) -> Option<BTreeMap<Bucket, ModelStats>> {
+        let entries = self.by_conversation.remove(id)?;
+        for (bucket, stats) in &entries {
+            if let Some(total) = self.totals.get_mut(bucket) {
+                total.replace(stats, &ModelStats::default());
+                if *total == PendingTokens::default() {
+                    self.totals.remove(bucket);
+                }
+            }
+        }
+        Some(entries)
+    }
+}
+
+/// SSE が持つ 5 種のトークンだけを保持する。1 バケットにつき各会話が最大 u64::MAX、
+/// 会話数は usize の範囲なので、u128 の小計なら 64 ビット環境でも振り替え前の値を保てる。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct PendingTokens {
+    input: u128,
+    output: u128,
+    cache_read: u128,
+    cache_creation: u128,
+    reasoning: u128,
+}
+
+impl PendingTokens {
+    fn replace(&mut self, old: &ModelStats, new: &ModelStats) {
+        let update = |total: &mut u128, before: u64, after: u64| {
+            *total = *total - u128::from(before) + u128::from(after);
+        };
+        update(&mut self.input, old.input_tokens, new.input_tokens);
+        update(&mut self.output, old.output_tokens, new.output_tokens);
+        update(
+            &mut self.cache_read,
+            old.cache_read_tokens,
+            new.cache_read_tokens,
+        );
+        update(
+            &mut self.cache_creation,
+            old.cache_creation_tokens,
+            new.cache_creation_tokens,
+        );
+        update(
+            &mut self.reasoning,
+            old.reasoning_output_tokens,
+            new.reasoning_output_tokens,
+        );
+    }
+
+    fn stats(&self) -> ModelStats {
+        let cap = |value| u64::try_from(value).unwrap_or(u64::MAX);
+        ModelStats {
+            input_tokens: cap(self.input),
+            output_tokens: cap(self.output),
+            cache_read_tokens: cap(self.cache_read),
+            cache_creation_tokens: cap(self.cache_creation),
+            reasoning_output_tokens: cap(self.reasoning),
+            ..Default::default()
+        }
+    }
 }
 
 impl AggregatorInner {
@@ -350,10 +425,11 @@ impl Aggregator {
                 claude_cli: ClaudeState::default(),
                 claude_desktop: ClaudeState::default(),
                 codex: UsageBuckets::new(),
+                codex_legacy: BTreeMap::new(),
                 codex_last_sessions: HashMap::new(),
                 codex_sessions: HashMap::new(),
                 codex_token_sources: HashMap::new(),
-                codex_pending_sse: HashMap::new(),
+                codex_pending_sse: PendingSse::default(),
             }),
         }
     }
@@ -405,17 +481,11 @@ impl Aggregator {
                         if g.codex_token_sources.get(&source_key)
                             != Some(&CodexTokenSource::Metrics)
                         {
-                            record_into(&mut g.codex, &bucket, &stats);
                             g.last_updated = Some(OffsetDateTime::now_utc());
-                            // session 未着で暫定計上した分は、後で provider / effort が
-                            // 確定した時に正しいバケットへ移せるよう pending として控える。
                             if let Some(cid) = pending_conversation_id {
-                                g.codex_pending_sse
-                                    .entry(cid)
-                                    .or_default()
-                                    .entry(bucket.clone())
-                                    .or_default()
-                                    .add(&stats);
+                                g.codex_pending_sse.record(cid, bucket, &stats);
+                            } else {
+                                record_codex_usage(&mut g, service, bucket, &stats);
                             }
                             g.codex_token_sources
                                 .insert(source_key, CodexTokenSource::Logs);
@@ -530,7 +600,14 @@ impl Aggregator {
                 .and_modify(|entry| entry.stats.add(&bucket.stats))
                 .or_insert_with(|| bucket.clone());
         }
-        let codex = g.codex.clone();
+        // 未確定分も表示するが、飽和した表示値を後の振り替えには使わない。
+        let mut codex = g.codex.clone();
+        for ((_, bucket), stats) in &g.codex_legacy {
+            record_into(&mut codex, bucket, stats);
+        }
+        for (bucket, total) in &g.codex_pending_sse.totals {
+            record_into(&mut codex, bucket, &total.stats());
+        }
         let (started_at, last_updated) = (g.started_at, g.last_updated);
         drop(g);
 
@@ -772,7 +849,7 @@ fn extract_codex_sse_response_completed(
         .unwrap_or_else(|| codex_effort_from_session(session));
     let bucket = Bucket::from_parts(codex_provider_from_session(session), model, effort);
     // session 未着時は provider が暫定値になるため、effort を直接取得できた場合も pending
-    // に積む。id 無しの旧 telemetry は従来どおり unknown バケット全体を後から移す。
+    // に積む。ID のない旧形式では同じサービスの unknown 分だけを後から移す。
     // `handle_responses` span から合成しただけの session も provider が暫定値なので、
     // provider と effort の両方が確定するまで pending を維持する。
     let pending_conversation_id = if has_conversation_id
@@ -908,7 +985,7 @@ fn ingest_codex_token(g: &mut AggregatorInner, service: &str, metric: &Metric) -
             continue;
         }
         let bucket = Bucket::from_parts(provider, model, effort);
-        record_into(&mut g.codex, &bucket, &stats);
+        record_codex_usage(g, service, bucket, &stats);
         g.codex_token_sources
             .insert(source_key, CodexTokenSource::Metrics);
         hits += 1;
@@ -941,7 +1018,7 @@ fn ingest_codex_turn_count(g: &mut AggregatorInner, service: &str, metric: &Metr
             ..Default::default()
         };
         let bucket = Bucket::from_parts(provider, model, effort);
-        record_into(&mut g.codex, &bucket, &stats);
+        record_codex_usage(g, service, bucket, &stats);
         hits += 1;
     }
     hits
@@ -971,7 +1048,7 @@ fn ingest_codex_duration(g: &mut AggregatorInner, service: &str, metric: &Metric
             ..Default::default()
         };
         let bucket = Bucket::from_parts(provider, model, effort);
-        record_into(&mut g.codex, &bucket, &stats);
+        record_codex_usage(g, service, bucket, &stats);
         hits += 1;
     }
     hits
@@ -1059,149 +1136,71 @@ fn update_codex_session_with_last(
             session.provider_confirmed = true;
         }
     }
-    let provider = session.provider.clone();
-    let model = session.model.clone();
-    let effort = session.effort.clone();
-    let conversation_id = session.conversation_id.clone();
-    let provider_confirmed = session.provider_confirmed;
-    if !conversation_id.is_empty() {
+    let moved = if session.conversation_id.is_empty() {
+        resolve_codex_legacy(g, service, &session)
+    } else {
+        let moved = merge_codex_pending_sse(g, &session);
         g.codex_sessions
-            .insert(conversation_id.clone(), session.clone());
-    }
+            .insert(session.conversation_id.clone(), session.clone());
+        moved
+    };
     if update_last {
         g.codex_last_sessions.insert(service.to_string(), session);
     }
-    // session が同じでも、前回の後に pending が積まれていれば動かす必要がある。
-    merge_codex_pending_sse(
-        g,
-        &provider,
-        &model,
-        &conversation_id,
-        &effort,
-        provider_confirmed,
-    )
+    moved
 }
 
-/// `conversation_starts` (または相当する span event) が遅れて届いたとき、
-/// session 未着時の暫定 provider / effort に積んでいた SSE 完了 token を確定バケットへ移す。
-///
-/// `conversation_id` が分かる場合は当該 conversation の累計だけ動かす。複数 conversation が
-/// 同じ model を共有していても、他の未解決 conversation を巻き込まない。conversation_id が
-/// 無い古い telemetry のみ、unknown バケット全体を寄せる旧挙動を維持する。
-///
-/// 戻り値は、バケット間で usage を移したか (累計の内訳が変わったか)。
-fn merge_codex_pending_sse(
-    g: &mut AggregatorInner,
-    provider: &str,
-    model: &str,
-    conversation_id: &str,
-    effort: &str,
-    provider_confirmed: bool,
-) -> bool {
-    if !conversation_id.is_empty() {
-        // SSE が session 未着のまま届いた場合、pending エントリは
-        // `codex_provider_from_session(None)` のデフォルト (OpenAI) で keyed され
-        // ている。後で conversation_starts が別 provider (例: azure /
-        // openai-compatible custom endpoint) で到着すると、`provider=session の
-        // provider` だけで lookup すると miss して pending が残り続け、
-        // SSE 時に積んだ暫定 provider / effort バケットの値も移動できない。
-        // そこで `conversation_id` でマッチするすべての pending を
-        // 取得し、各 from バケット (pending エントリが指す provider / effort) から
-        // to バケット (session の provider / effort) へ個別に移す。
-        //
-        // マッチは `conversation_id` だけで行う。pending のバケット自身が model を持つので
-        // session 側の model は不要で、model の一致を要求すると `handle_responses` span から
-        // 合成した session (model 属性を持たないことがある) で pending を解決できず、span から
-        // 拾えた effort が失われて usage が `effort=unknown` バケットに取り残される。
-        //
-        // 当該 conversation の pending はまとめて取り出し、置き直す分は別の map に集めてから
-        // 戻す。1 件ずつ remove / insert すると、置き直した先がまだ処理していない別の
-        // バケットと同じときに、そのバケットの remove が置き直した分ごと消してしまう
-        // (HashMap の反復順で結果が変わり、provider の振り分けを誤る)。
-        let Some(entries) = g.codex_pending_sse.remove(conversation_id) else {
-            return false;
-        };
-        let mut kept: BTreeMap<Bucket, ModelStats> = BTreeMap::new();
-        let mut moved_any = false;
-        for (actual_from, pending) in entries {
-            // response に最も近い SSE 自身の effort を優先し、SSE が unknown の場合だけ
-            // 遅着した session の effort で補完する。
-            let resolved_effort = if actual_from.effort == UNKNOWN {
-                non_empty(effort.to_string())
-            } else {
-                actual_from.effort.clone()
-            };
-            let actual_to = Bucket::from_parts(
-                provider.to_string(),
-                actual_from.model.clone(),
-                resolved_effort,
-            );
-            // provider が暫定 (`handle_responses` span から合成した session) のうちは
-            // pending を捨てず、確定した effort と暫定 provider で置き直す。ここで
-            // 捨てると、後から本物の `conversation_starts` が非既定 provider (Azure や
-            // openai-compatible endpoint) で届いても usage を移せず、暫定 provider の
-            // バケットに取り残される。effort が unknown の場合も、後続の補完に備えて保留する。
-            if !provider_confirmed || actual_to.effort == UNKNOWN {
-                kept.entry(actual_to.clone()).or_default().add(&pending);
-            }
-            if actual_from != actual_to {
-                move_codex_bucket_stats(g, &actual_from, &actual_to, &pending);
-                moved_any = true;
-            }
-        }
-        if !kept.is_empty() {
-            g.codex_pending_sse
-                .insert(conversation_id.to_string(), kept);
-        }
-        return moved_any;
+/// 会話 ID のないメトリクスと旧形式の SSE は、同じサービスのセッションだけで補完する。
+fn record_codex_usage(g: &mut AggregatorInner, service: &str, bucket: Bucket, stats: &ModelStats) {
+    if bucket.effort == UNKNOWN {
+        g.codex_legacy
+            .entry((service.to_string(), bucket))
+            .or_default()
+            .add(stats);
+    } else {
+        record_into(&mut g.codex, &bucket, stats);
     }
-    // ここから下は conversation_id を持たない古い telemetry 向けの互換経路。
-    // model が分からないと移動元バケットを特定できない (`non_empty` で "unknown" に
-    // 化けて無関係なバケットを動かす) ため、ここで打ち切る。
-    if model.is_empty() || effort.is_empty() || effort == UNKNOWN {
+}
+
+fn resolve_codex_legacy(g: &mut AggregatorInner, service: &str, session: &CodexSession) -> bool {
+    // モデルが不明な場合、無関係な unknown バケットを動かさない。
+    if session.model.is_empty() || session.effort.is_empty() || session.effort == UNKNOWN {
         return false;
     }
-    let from = Bucket::from_parts(provider.to_string(), model.to_string(), UNKNOWN.to_string());
-    let to = Bucket::from_parts(provider.to_string(), model.to_string(), effort.to_string());
-    if from == to {
-        return false;
-    }
-    // conversation_id が空: 古い telemetry 互換。unknown バケットの残り全体を新 effort へ移す。
-    // ただし他 conversation の pending と取り違えないよう、pending として保留されている分は
-    // 残しておく (該当 conversation の session 到達時に正しく動かすため)。
-    // 移動元のバケットが無ければ pending を数える必要もない (全 conversation をなめない)。
-    let Some(from_stats) = g.codex.get(&from.key()) else {
+    let from = Bucket::from_parts(&session.provider, &session.model, UNKNOWN);
+    let Some(stats) = g.codex_legacy.remove(&(service.to_string(), from)) else {
         return false;
     };
-    let pending_total = sum_pending_for_bucket(g, &from);
-    let movable = from_stats.stats.saturating_sub_stats(&pending_total);
-    if !movable.has_any_value() {
-        return false;
-    }
-    move_codex_bucket_stats(g, &from, &to, &movable);
+    let to = Bucket::from_parts(&session.provider, &session.model, &session.effort);
+    record_into(&mut g.codex, &to, &stats);
     true
 }
 
-fn move_codex_bucket_stats(
-    g: &mut AggregatorInner,
-    from: &Bucket,
-    to: &Bucket,
-    stats: &ModelStats,
-) {
-    subtract_from(&mut g.codex, from, stats);
-    record_into(&mut g.codex, to, stats);
-}
-
-fn sum_pending_for_bucket(g: &AggregatorInner, bucket: &Bucket) -> ModelStats {
-    let mut total = ModelStats::default();
-    for stats in g
-        .codex_pending_sse
-        .values()
-        .filter_map(|per_bucket| per_bucket.get(bucket))
-    {
-        total.add(stats);
+/// 対象の会話だけを取り出し、内訳が変わったときに限りサマリーを更新する。
+/// セッションのモデル名は欠けることがあるので、SSE のモデル名をそのまま使う。
+fn merge_codex_pending_sse(g: &mut AggregatorInner, session: &CodexSession) -> bool {
+    let Some(entries) = g.codex_pending_sse.take(&session.conversation_id) else {
+        return false;
+    };
+    let mut moved = false;
+    for (from, stats) in entries {
+        // SSE 自身が持つ effort を優先する。provider の確定は effort と独立に扱う。
+        let effort = if from.effort == UNKNOWN {
+            &session.effort
+        } else {
+            &from.effort
+        };
+        let to = Bucket::from_parts(&session.provider, &from.model, effort);
+        moved |= from != to;
+        if session.provider_confirmed && to.effort != UNKNOWN {
+            record_into(&mut g.codex, &to, &stats);
+        } else {
+            // 付け替え先が同じバケットになる場合も、未処理の分を消さずに合算する。
+            g.codex_pending_sse
+                .record(session.conversation_id.clone(), to, &stats);
+        }
     }
-    total
+    moved
 }
 
 /// `codex.conversation_starts` が欠けた時の effort 補完元。
@@ -1281,20 +1280,10 @@ fn update_codex_last_effort(g: &mut AggregatorInner, service: &str, effort: &str
         return false;
     }
     last.effort = effort.to_string();
-    // conversation.id を一切持たない古い telemetry では、last session 自体も
-    // conversation.id を持たない。その場合だけ、unknown バケットへ積んだ usage を移す
-    // 旧来の互換処理を走らせる (conversation.id 付きの pending には触れない)。
-    let legacy_merge = last.conversation_id.is_empty().then(|| {
-        (
-            last.provider.clone(),
-            last.model.clone(),
-            last.provider_confirmed,
-        )
-    });
+    // ID 付きセッションは、どの会話の span か分からない限り補完しない。
+    let moved = last.conversation_id.is_empty() && resolve_codex_legacy(g, service, &last);
     g.codex_last_sessions.insert(service.to_string(), last);
-    legacy_merge.is_some_and(|(provider, model, provider_confirmed)| {
-        merge_codex_pending_sse(g, &provider, &model, "", effort, provider_confirmed)
-    })
+    moved
 }
 
 /// Anthropic logs では `claude-opus-4-7`、metrics/spans では
@@ -3833,6 +3822,176 @@ mod tests {
         let agent = &snap.agents[AGENT_CLAUDE];
         let sum: u64 = agent.buckets.values().map(|b| b.stats.input_tokens).sum();
         assert_eq!(agent.total.input_tokens, sum, "{:?}", agent.buckets);
+    }
+
+    #[test]
+    fn codex_legacy_effort_moves_only_usage_from_the_same_service() {
+        let agg = Aggregator::new();
+        let start = |service, effort| {
+            make_log_req(
+                service,
+                "codex.conversation_starts",
+                vec![kv_str("model", "gpt-m"), kv_str("reasoning_effort", effort)],
+            )
+        };
+        // 同じモデルでも TUI は SSE、Exec はメトリクスを採用する。
+        agg.ingest_logs(&make_log_req(
+            SERVICE_CODEX_TUI,
+            "codex.sse_event",
+            vec![
+                kv_str("event.kind", "response.completed"),
+                kv_str("model", "gpt-m"),
+                kv_int("input_token_count", 11),
+            ],
+        ));
+        for (service, n) in [(SERVICE_CODEX_TUI, 1), (SERVICE_CODEX_EXEC, 2)] {
+            agg.ingest_metrics(&make_metric_req(
+                service,
+                vec![
+                    codex_token_metric("gpt-m", "input", 20.0),
+                    codex_turn_count("gpt-m", n),
+                    codex_duration_metric("gpt-m", n as f64 * 100.0),
+                ],
+            ));
+        }
+        let before = agg.snapshot();
+        let unknown = &before.agents[AGENT_CODEX].buckets["OpenAI/gpt-m/unknown"].stats;
+        assert_eq!(unknown.input_tokens, 31);
+        assert_eq!(unknown.request_count, 3);
+        assert_eq!(unknown.duration_ms, 300);
+
+        assert_eq!(agg.ingest_logs(&start(SERVICE_CODEX_TUI, "high")), 1);
+        assert_eq!(agg.ingest_logs(&start(SERVICE_CODEX_TUI, "high")), 0);
+        let snap = agg.snapshot();
+        let buckets = &snap.agents[AGENT_CODEX].buckets;
+        let high = &buckets["OpenAI/gpt-m/high"].stats;
+        assert_eq!(high.input_tokens, 11);
+        assert_eq!(high.request_count, 1);
+        assert_eq!(high.duration_ms, 100);
+        assert_eq!(buckets["OpenAI/gpt-m/unknown"].stats.input_tokens, 20);
+
+        // Exec はセッションの後に ID のない span で effort だけが判明する。
+        assert_eq!(agg.ingest_logs(&start(SERVICE_CODEX_EXEC, "")), 0);
+        assert_eq!(
+            agg.ingest_traces(&make_trace_req(
+                SERVICE_CODEX_EXEC,
+                vec![handle_responses_span("low")],
+            )),
+            1
+        );
+        let snap = agg.snapshot();
+        let agent = &snap.agents[AGENT_CODEX];
+        assert_eq!(agent.buckets.len(), 2);
+        let low = &agent.buckets["OpenAI/gpt-m/low"].stats;
+        assert_eq!(low.input_tokens, 20);
+        assert_eq!(low.request_count, 2);
+        assert_eq!(low.duration_ms, 200);
+        assert_eq!(agent.total.input_tokens, 31);
+    }
+
+    #[test]
+    fn codex_pending_totals_track_all_token_types_until_the_last_conversation_resolves() {
+        let agg = Aggregator::new();
+        for id in ["a", "b", "a"] {
+            agg.ingest_logs(&make_log_req(
+                SERVICE_CODEX_EXEC,
+                "codex.sse_event",
+                vec![
+                    kv_str("event.kind", "response.completed"),
+                    kv_str("conversation.id", id),
+                    kv_str("model", "gpt-m"),
+                    kv_str("model_reasoning_effort", "high"),
+                    kv_int("input_token_count", 10),
+                    kv_int("output_token_count", 5),
+                    kv_int("cached_token_count", 4),
+                    kv_int("cache_write_token_count", 3),
+                    kv_int("reasoning_token_count", 2),
+                ],
+            ));
+        }
+        let check = |n: u64| {
+            let snap = agg.snapshot();
+            let agent = &snap.agents[AGENT_CODEX];
+            assert_eq!(agent.total.input_tokens, 30);
+            assert_eq!(agent.total.output_tokens, 15);
+            if n == 0 {
+                assert_eq!(agent.buckets.len(), 1);
+                assert_eq!(
+                    agent.buckets["azure/gpt-m/high"].stats.cache_read_tokens,
+                    12
+                );
+                return;
+            }
+            let stats = &agent.buckets["OpenAI/gpt-m/high"].stats;
+            assert_eq!(stats.input_tokens, 10 * n);
+            assert_eq!(stats.output_tokens, 5 * n);
+            assert_eq!(stats.cache_read_tokens, 4 * n);
+            assert_eq!(stats.cache_creation_tokens, 3 * n);
+            assert_eq!(stats.reasoning_output_tokens, 2 * n);
+        };
+        check(3);
+        for (id, remaining) in [("a", 1), ("b", 0)] {
+            agg.ingest_logs(&make_log_req(
+                SERVICE_CODEX_EXEC,
+                "codex.conversation_starts",
+                vec![
+                    kv_str("conversation.id", id),
+                    kv_str("provider_name", "azure"),
+                ],
+            ));
+            check(remaining);
+        }
+    }
+
+    #[test]
+    fn codex_pending_resolution_preserves_other_usage_after_saturation() {
+        let agg = Aggregator::new();
+        let sse = |cid, tokens| {
+            make_log_req(
+                SERVICE_CODEX_TUI,
+                "codex.sse_event",
+                vec![
+                    kv_str("event.kind", "response.completed"),
+                    kv_str("conversation.id", cid),
+                    kv_str("model", "gpt-m"),
+                    kv_int("input_token_count", tokens),
+                ],
+            )
+        };
+        for n in [i64::MAX, i64::MAX, 1, 5] {
+            agg.ingest_logs(&sse("a", n));
+        }
+        agg.ingest_logs(&sse("b", 7));
+        agg.ingest_logs(&sse("", 3));
+        assert_eq!(
+            agg.snapshot().agents[AGENT_CODEX].total.input_tokens,
+            u64::MAX
+        );
+
+        // 公開値が上限に達しても、別の会話と ID なしの内訳を失わない。
+        agg.ingest_logs(&make_log_req(
+            SERVICE_CODEX_TUI,
+            "codex.conversation_starts",
+            vec![
+                kv_str("conversation.id", "a"),
+                kv_str("provider_name", "azure"),
+                kv_str("reasoning_effort", "high"),
+            ],
+        ));
+        let snap = agg.snapshot();
+        let buckets = &snap.agents[AGENT_CODEX].buckets;
+        assert_eq!(buckets["azure/gpt-m/high"].stats.input_tokens, u64::MAX);
+        assert_eq!(buckets["OpenAI/gpt-m/unknown"].stats.input_tokens, 10);
+
+        agg.ingest_logs(&make_log_req(
+            SERVICE_CODEX_TUI,
+            "codex.conversation_starts",
+            vec![kv_str("model", "gpt-m"), kv_str("reasoning_effort", "low")],
+        ));
+        let snap = agg.snapshot();
+        let buckets = &snap.agents[AGENT_CODEX].buckets;
+        assert_eq!(buckets["OpenAI/gpt-m/low"].stats.input_tokens, 3);
+        assert_eq!(buckets["OpenAI/gpt-m/unknown"].stats.input_tokens, 7);
     }
 
     /// conversation.id を一切持たない古い telemetry では、conversation.id 無しの span が

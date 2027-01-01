@@ -174,6 +174,8 @@ Claude Code CLI (`claude-code`) and Desktop (`claude-code-desktop`) share the `a
 
 For each Codex service and model, the first source to report token usage wins. An SSE completion can identify itself as `codex.sse_event` in the `event.name` attribute, the top-level event name or the log body. If it arrives first, matching turn metrics add no extra tokens.
 
+When Codex omits both the conversation ID and the reasoning effort, usage can appear under `unknown`. If the TUI and Exec share a model, a later TUI session without an ID can resolve only the TUI's share.
+
 ```bash
 curl -s http://localhost:4318/stats | jq
 ```

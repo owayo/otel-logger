@@ -174,6 +174,8 @@ Claude Code の CLI (`claude-code`) と Desktop (`claude-code-desktop`) は `age
 
 Codex のトークン数は、サービスとモデルの組ごとに先に届いた集計元を採用します。SSE 完了ログの `codex.sse_event` は、`event.name` 属性、トップレベルのイベント名、本文のどこにあっても認識します。使用量のあるログが先に届けば、後続のターンのメトリクスでトークンを二重に加算しません。
 
+Codex の会話 ID がなく、推論の強度 (effort) も不明な使用量は `unknown` に表示します。TUI と Exec が同じモデルを使っていても、後から会話 ID のない TUI セッションで effort が判明したときに移るのは TUI の分だけです。
+
 ```bash
 curl -s http://localhost:4318/stats | jq
 ```
