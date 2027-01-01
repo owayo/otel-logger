@@ -37,6 +37,14 @@ mise exec -- cargo run --release --locked --example replay_check -- otel-logger.
 
 Decode failures are reported on stderr and produce a nonzero exit status. Totals from valid batches are still printed for diagnosis; a successful verification requires zero failures. Read errors also return a nonzero status.
 
+## Real-log verification (2027-01-01)
+
+The local captures for December 30, December 31 and January 1 contained 40,255, 11,804 and 14,193 batches respectively. We froze the January 1 capture at the last complete newline. A successful CI job contributed another 494 batches, bringing the total to 66,746. We replayed each file separately with zero decode failures. All eight totals per agent matched both an independent calculation and the sum of the buckets, allowing for floating-point rounding in costs.
+
+In CI, tokens and cost for 30 Claude Code 2.1.358 API requests matched the metrics. For both Codex 0.180.0 models, all five token counts from 164 SSE completions matched the turn metrics. In all four files, the original and v2 histograms agreed on tokens and duration per service and model. Local sessions were still running, so their logs and metrics could cover different time ranges.
+
+In a separate compatibility test, we removed the conversation ID and effort from two CI SSE completions for the same model and assigned one to the TUI and one to Exec. A TUI session without an ID then reported `high` effort. Before the fix, all 23,939 input tokens moved to `high`. After the fix, only the TUI's 11,969 moved and the 11,970 from Exec stayed under `unknown`. The live `GET /stats` response and a replay of the saved JSONL agreed.
+
 ## Real-log verification (2026-12-30)
 
 We replayed 660 local batches captured up to a complete newline and 265 batches from a successful CI job in separate runs. All 925 batches decoded successfully. Each agent's eight totals matched both an independent calculation and the sum of its buckets. The local capture contained 83 Codex SSE completions. The corresponding turn metrics fell outside the capture.

@@ -37,16 +37,17 @@ Codex の同じ使用量は、SSE 完了ログと turn token metrics の両方�
 
 ログでは、セッション開始と SSE 完了に同じ優先順位を使います。`event.name` 属性が空でない文字列なら、その値を採用します。なければ、トップレベルの `LogRecord.event_name` が `codex.` で始まるときはその値を、それ以外は文字列の本文を使います。1 件のログで採用する名前は 1 つです。たとえば属性が `codex.websocket_event` なら、本文が `codex.sse_event` でも SSE を集計元に選びません。SSE 完了の集計には `event.kind=response.completed` と使用量も必要です。
 
-Codex 0.144.1+ の SSE completion に含まれる `model_reasoning_effort` を直接採用し、session 到着前でも実測した `gpt-5.6-terra` の high/xhigh を保持します。Codex token log が `conversation_starts` より先に届いた場合は、一時的な `effort=unknown` bucket を、後から届いた provider/model/effort bucket へ統合します。pending usage は provider/model/effort/conversation 単位で保留し、遅れて `codex.conversation_starts` が届いた時は、当該 conversation だけを確定 provider (Azure や OpenAI-compatible endpoint) へ移します。既知の SSE effort は保持し、SSE に effort が無い場合だけ session の値で補完します。
+SSE 完了ログに `model_reasoning_effort` があれば、その値を優先します。`conversation.id` があれば同じ ID のセッションから provider と不足している effort を補います。別の会話の値は使いません。セッションが後から届く場合も、その会話の使用量だけを振り替えます。
 
-`conversation.id` が付与された SSE 完了ログは、対応する `codex.conversation_starts` メタデータにだけ紐付け、別 conversation の直近 session には決してフォールバックしません。メタデータがまだ届いていない場合は一旦 `effort=unknown` バケットに格納し、後から到着した時点で正しい effort バケットへ統合します。これにより、複数 conversation が混在したり、日をまたいだ継続セッションでも token usage が誤った effort バケットに移動しません。`handle_responses` span から effort を再取得する際も `conversation.id` を尊重し、別 conversation の session を壊しません。Codex 0.163.0 以降、この span は `conversation.id` を持ちません (親の `codex.sampling` span が持ちます)。どの conversation の span か分からないので、更新するのは service ごとの fallback (次の段落) だけです。conversation ごとの session や、メタデータを待っている usage には触れません。
+ターンのメトリクスと旧形式の SSE に会話 ID がない場合は、同じ `service.name` の直近のセッションを参照します。effort が不明な分は `unknown` として表示します。後から会話 ID のないセッションで effort が判明すると、同じサービス・provider・モデルのトークン数、リクエスト数、所要時間だけを移します。たとえば TUI の入力が 11、Exec の入力が 20 なら、TUI の effort が `high` と判明した時点で `high` に 11、`unknown` に 20 が残ります。
 
-`conversation.id` / effort を持たない Codex turn metrics は、同じ `service.name` で最後に観測した session だけを fallback に使います。TUI (`codex_cli_rs`) と Exec (`codex_exec`) が同時稼働しても、片方の provider / effort がもう片方の metrics に混入しません。
+`handle_responses` スパンも、会話 ID がある場合は対応する会話だけを補完します。Codex 0.163.0 の実ログでは ID は親の `codex.sampling` にありました。ID がないスパンはサービス別の直近の effort だけを更新し、ID 付きの会話やその保留分を変更しません。
 
 provider と effort は独立して補完します。provider が先に判明して effort が未判明なら、usage を正しい provider の unknown-effort バケットへ移し、後から effort を補完できるよう保留を続けます。provider 属性が欠けたイベントで確定済み provider を消すことはありません。
 
 ## カウンタの保護
 
+- Codex の確定分と保留分は表示時に合算する。表示値が `u64::MAX` に達した後に 1 件の会話を別のバケットへ移しても、ほかの会話の使用量は残る。
 - `NoRecordedValue` フラグ付きの metric point は欠測を表す。累計、token source の選択、Claude のモデル名の補完は欠測点を除いて行う。ほかのフラグだけが立った点は通常どおり集計する。受信した payload は JSONL にそのまま保存する
 - provider/model/effort を固定 allowlist で制限せず動的に保持するため、`gpt-5.6-terra` や Fable のような新しい識別子も lossless に記録する。component 内に `/` や `%` が含まれても別バケットと衝突しない
 - token / duration / cost の属性値や metric 値に NaN / Infinity / 範囲外の巨大な double が混入しても、parse 時点で弾いて累計を破壊しない (信頼できない telemetry source からの `i64::MAX` / `u64::MAX` 飽和値や `cost_usd=inf` の混入を防ぐ)
